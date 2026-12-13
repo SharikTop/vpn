@@ -1,4 +1,4 @@
-    
+
 import asyncio
 import logging
 from datetime import datetime
@@ -92,21 +92,69 @@ def format_money(kopecks: int) -> str:
     return f"{rubles:,}".replace(",", " ") + f",{remainder:02d} ₽"
 
 
+
 def tariffs_keyboard(tariffs: list[dict]) -> InlineKeyboardMarkup:
-    """Создаёт inline-клавиатуру со списком доступных тарифов."""
+    """Создаёт минималистичную inline-клавиатуру тарифов."""
+
+    tariff_icons = {
+        "START": "🔹",
+        "STANDARD": "⚡️",
+        "PREMIUM": "💎",
+    }
+
     buttons = []
+
     for tariff in tariffs:
-        code = tariff["code"]
+        code = tariff["code"].upper()
         name = tariff["name"]
         price = tariff["price"]
-        price_text = "БЕСПЛАТНО" if price == 0 else format_money(price)
-        buttons.append([InlineKeyboardButton(
-            text=f"{name} — {price_text}",
-            callback_data=f"tariff:select:{code}"
-        )])
-    return InlineKeyboardMarkup(inline_keyboard=buttons + [[
-        InlineKeyboardButton(text="🔄 Обновить тарифы", callback_data="tariff:list")
-    ]])
+
+        icon = tariff_icons.get(code, "🔹")
+
+        if price == 0:
+            price_text = "Бесплатно"
+        elif price % 100 == 0:
+            rubles = price // 100
+            price_text = f"{rubles:,}".replace(",", " ") + " ₽"
+        else:
+            price_text = format_money(price)
+
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"{icon} {name} — {price_text}",
+                callback_data=f"tariff:select:{code}"
+            )
+        ])
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_tariffs_text() -> str:
+    """Формирует красивое описание тарифов NordKey."""
+
+    return (
+        "🛒 <b>Тарифы NordKey</b>\n\n"
+        "Выбери подходящий план на <b>30 дней</b>. "
+        "Подключение занимает 1 минуту:\n\n"
+
+        "<blockquote>"
+        "🔹 <b>START — Бесплатно</b>\n"
+        "• 1 устройство\n"
+        "• 10 ГБ трафика"
+        "</blockquote>\n"
+
+        "<blockquote>"
+        "⚡️ <b>STANDARD — 300 ₽</b>\n"
+        "• До 3 устройств\n"
+        "• Безлимитный трафик"
+        "</blockquote>\n"
+
+        "<blockquote>"
+        "💎 <b>PREMIUM — 1 500 ₽</b>\n"
+        "• До 5 устройств\n"
+        "• Безлимитный трафик + приоритет"
+        "</blockquote>"
+    )
 
 
 def tariff_confirm_keyboard(tariff_code: str) -> InlineKeyboardMarkup:
@@ -238,13 +286,7 @@ async def buy_vpn_handler(message: Message):
         )
         return
 
-    text = (
-        "🛒 <b>Тарифы NordKey</b>\n\n"
-        "Все тарифы действуют <b>30 дней</b>. Выбери подходящий вариант:\n\n"
-        "🟢 <b>START</b> — бесплатно, 1 устройство, 10 ГБ.\n"
-        "🔵 <b>STANDARD</b> — 300 ₽, 3 устройства, безлимитный трафик.\n"
-        "🟣 <b>PREMIUM</b> — 1 500 ₽, 5 устройств, безлимитный трафик."
-    )
+    text = get_tariffs_text()
     await message.answer(text, reply_markup=tariffs_keyboard(tariffs))
 
 
@@ -256,10 +298,7 @@ async def tariff_list_handler(callback: CallbackQuery):
         await callback.answer("Нет доступных тарифов.", show_alert=True)
         return
 
-    text = (
-        "🛒 <b>Тарифы NordKey</b>\n\n"
-        "Все тарифы действуют <b>30 дней</b>. Выбери подходящий вариант:"
-    )
+    text = get_tariffs_text()
     await callback.message.edit_text(text, reply_markup=tariffs_keyboard(tariffs))
     await callback.answer()
 
