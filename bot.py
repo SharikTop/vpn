@@ -13,6 +13,7 @@ from config import BOT_TOKEN
 from database.db import init_db, register_user, get_user
 from keyboards.reply import main_reply_keyboard
 
+from datetime import datetime
 
 # ==========================================
 # НАСТРОЙКА ЛОГИРОВАНИЯ
@@ -107,50 +108,85 @@ async def buy_vpn_handler(message: Message):
     )
 
 
+
 # ==========================================
 # КНОПКА: ПРОФИЛЬ
 # ==========================================
 
+def format_registration_date(date_string: str) -> str:
+    """
+    Преобразует дату регистрации из ISO-формата
+    в привычный формат ДД.ММ.ГГГГ.
+    """
+
+    try:
+        date_object = datetime.fromisoformat(date_string)
+        return date_object.strftime("%d.%m.%Y")
+
+    except (ValueError, TypeError):
+        logger.warning("Не удалось обработать дату регистрации: %s", date_string)
+        return "Неизвестно"
+
+
 @dp.message(F.text == "👤 Профиль")
 async def profile_handler(message: Message):
+    """
+    Показывает персональную карточку пользователя NordKey.
+    """
 
     telegram_id = message.from_user.id
 
-    # Получаем пользователя из базы данных.
+    # Получаем данные пользователя из SQLite.
     user = await get_user(telegram_id)
 
     if user is None:
         await message.answer(
-            "❌ Пользователь не найден. Отправь /start."
+            "❌ Пользователь не найден.\n"
+            "Пожалуйста, отправь команду /start."
         )
         return
 
-    username = (
-        f"@{escape(user['username'])}"
-        if user["username"]
-        else "Не указан"
-    )
-
+    # Безопасно обрабатываем пользовательские данные.
     first_name = escape(user["first_name"] or "Не указано")
 
-    created_at = escape(user["created_at"])
+    if user["username"]:
+        username = f"@{escape(user['username'])}"
+    else:
+        username = "Не указан"
 
-    text = (
-        "👤 <b>Твой профиль NordKey</b>\n\n"
-        f"🆔 <b>Telegram ID:</b> <code>{telegram_id}</code>\n"
+    # Форматируем дату регистрации.
+    registration_date = format_registration_date(
+        user["created_at"]
+    )
+
+    # Получаем баланс.
+    balance = user["balance"]
+
+    # Пока система VPN-подписок не подключена.
+    subscription_status = "🔴 Не активна"
+
+    # Формируем карточку профиля.
+    profile_text = (
+        "👤 <b>Профиль NordKey</b>\n\n"
+
+        f"🆔 <b>Telegram ID:</b> "
+        f"<code>{telegram_id}</code>\n"
+
         f"👋 <b>Имя:</b> {first_name}\n"
+
         f"📱 <b>Username:</b> {username}\n"
-        f"💰 <b>Баланс:</b> {user['balance']} ₽\n"
-        f"📅 <b>Регистрация:</b> {created_at}\n\n"
-        "<i>Здесь будет отображаться информация "
-        "о твоих VPN-подписках.</i>"
+
+        f"💰 <b>Баланс:</b> {balance} ₽\n"
+
+        f"📅 <b>Регистрация:</b> {registration_date}\n\n"
+
+        f"📡 <b>Подписка:</b> {subscription_status}"
     )
 
     await message.answer(
-        text,
+        profile_text,
         reply_markup=main_reply_keyboard()
     )
-
 
 # ==========================================
 # КНОПКА: ПОМОЩЬ
