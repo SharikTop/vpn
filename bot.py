@@ -1,4 +1,4 @@
-
+    
 import asyncio
 import logging
 from datetime import datetime
@@ -8,7 +8,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
 from config import BOT_TOKEN
 
@@ -18,6 +18,10 @@ from database.db import (
     get_user,
     get_balance,
     get_transactions,
+    get_tariffs,
+    get_tariff,
+    get_active_subscription,
+    purchase_tariff,
 )
 
 from keyboards.reply import main_reply_keyboard
@@ -86,6 +90,57 @@ def format_money(kopecks: int) -> str:
     rubles, remainder = divmod(kopecks, 100)
 
     return f"{rubles:,}".replace(",", " ") + f",{remainder:02d} ₽"
+
+
+def tariffs_keyboard(tariffs: list[dict]) -> InlineKeyboardMarkup:
+    """Создаёт inline-клавиатуру со списком доступных тарифов."""
+    buttons = []
+    for tariff in tariffs:
+        code = tariff["code"]
+        name = tariff["name"]
+        price = tariff["price"]
+        price_text = "БЕСПЛАТНО" if price == 0 else format_money(price)
+        buttons.append([InlineKeyboardButton(
+            text=f"{name} — {price_text}",
+            callback_data=f"tariff:select:{code}"
+        )])
+    return InlineKeyboardMarkup(inline_keyboard=buttons + [[
+        InlineKeyboardButton(text="🔄 Обновить тарифы", callback_data="tariff:list")
+    ]])
+
+
+def tariff_confirm_keyboard(tariff_code: str) -> InlineKeyboardMarkup:
+    """Клавиатура подтверждения покупки выбранного тарифа."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить покупку", callback_data=f"tariff:buy:{tariff_code}")],
+        [InlineKeyboardButton(text="⬅️ К тарифам", callback_data="tariff:list")],
+    ])
+
+
+def tariff_description(tariff: dict) -> str:
+    """Формирует описание тарифа из данных базы."""
+    price = "Бесплатно" if tariff["price"] == 0 else format_money(tariff["price"])
+    traffic = tariff.get("traffic_limit_bytes")
+    if traffic:
+        traffic_text = f"{traffic / (1024 ** 3):g} ГБ за период"
+    else:
+        traffic_text = "Без ограничений"
+
+    server_access = {
+        "basic": "Базовые серверы",
+        "extended": "Расширенный выбор серверов",
+        "all": "Все серверы NordKey",
+    }.get(tariff.get("server_access"), "Серверы NordKey")
+
+    return (
+        f"📦 <b>{escape(tariff['name'])}</b>\n\n"
+        f"💰 Стоимость: <b>{price}</b>\n"
+        f"📅 Срок действия: <b>{tariff['duration_days']} дней</b>\n"
+        f"📱 Устройства: <b>{tariff['device_limit']}</b>\n"
+        f"🌐 Трафик: <b>{traffic_text}</b>\n"
+        f"🗺 Доступ: <b>{server_access}</b>\n\n"
+        "Нажми кнопку ниже, чтобы подтвердить покупку."
+    )
 
 
 async def get_profile_text(telegram_id: int) -> str | None:
@@ -173,19 +228,128 @@ async def start_handler(message: Message):
 
 @dp.message(F.text == "🛒 Купить VPN")
 async def buy_vpn_handler(message: Message):
+    """Показывает тарифы, сохранённые в базе данных."""
+    tariffs = await get_tariffs(active_only=True)
+
+    if not tariffs:
+        await message.answer(
+            "❌ Сейчас нет доступных тарифов. Попробуй немного позже.",
+            reply_markup=main_reply_keyboard()
+        )
+        return
 
     text = (
-        "🛒 <b>Покупка VPN</b>\n\n"
-        "Здесь ты сможешь выбрать подходящий тариф NordKey.\n\n"
-        "Мы подготовим несколько вариантов подписки "
-        "с разными сроками действия.\n\n"
-        "<i>Раздел покупки находится в разработке.</i>"
+        "🛒 <b>Тарифы NordKey</b>\n\n"
+        "Все тарифы действуют <b>30 дней</b>. Выбери подходящий вариант:\n\n"
+        "🟢 <b>START</b> — бесплатно, 1 устройство, 10 ГБ.\n"
+        "🔵 <b>STANDARD</b> — 300 ₽, 3 устройства, безлимитный трафик.\n"
+        "🟣 <b>PREMIUM</b> — 1 500 ₽, 5 устройств, безлимитный трафик."
     )
+    await message.answer(text, reply_markup=tariffs_keyboard(tariffs))
 
-    await message.answer(
-        text,
-        reply_markup=main_reply_keyboard()
+
+@dp.callback_query(F.data == "tariff:list")
+async def tariff_list_handler(callback: CallbackQuery):
+    """Повторно показывает список доступных тарифов."""
+    tariffs = await get_tariffs(active_only=True)
+    if not tariffs:
+        await callback.answer("Нет доступных тарифов.", show_alert=True)
+        return
+
+    text = (
+        "🛒 <b>Тарифы NordKey</b>\n\n"
+        "Все тарифы действуют <b>30 дней</b>. Выбери подходящий вариант:"
     )
+    await callback.message.edit_text(text, reply_markup=tariffs_keyboard(tariffs))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tariff:select:"))
+async def tariff_select_handler(callback: CallbackQuery):
+    """Показывает подробности и запрашивает подтверждение покупки."""
+    tariff_code = callback.data.split(":", 2)[2].upper()
+    tariff = await get_tariff(tariff_code)
+
+    if tariff is None or not tariff.get("is_active", 1):
+        await callback.answer("Этот тариф сейчас недоступен.", show_alert=True)
+        return
+
+    active_subscription = await get_active_subscription(callback.from_user.id)
+    if active_subscription and active_subscription.get("tariff_code") != tariff_code:
+        await callback.answer(
+            "У тебя уже есть активная подписка другого тарифа. Смена тарифа пока недоступна.",
+            show_alert=True
+        )
+        return
+
+    await callback.message.edit_text(
+        tariff_description(tariff),
+        reply_markup=tariff_confirm_keyboard(tariff_code)
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tariff:buy:"))
+async def tariff_purchase_handler(callback: CallbackQuery):
+    """Покупает тариф через атомарную функцию базы данных."""
+    tariff_code = callback.data.split(":", 2)[2].upper()
+
+    try:
+        await purchase_tariff(
+            telegram_id=callback.from_user.id,
+            tariff_code=tariff_code
+        )
+    except ValueError as error:
+        error_text = str(error)
+        if "баланс" in error_text.lower() or "недостаточно" in error_text.lower():
+            message_text = (
+                "❌ <b>Недостаточно средств</b>\n\n"
+                "Пополнить баланс пока нельзя: платёжная система ещё не подключена. "
+                "Попробуй бесплатный тариф START или вернись позже."
+            )
+        else:
+            message_text = f"⚠️ <b>Не удалось оформить подписку</b>\n\n{escape(error_text)}"
+        await callback.message.edit_text(
+            message_text,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="⬅️ К тарифам", callback_data="tariff:list")
+            ]])
+        )
+        await callback.answer("Покупка не выполнена.", show_alert=True)
+        return
+    except Exception:
+        logger.exception("Ошибка при покупке тарифа %s пользователем %s", tariff_code, callback.from_user.id)
+        await callback.message.edit_text(
+            "❌ Произошла техническая ошибка. Средства не должны быть списаны. Попробуй ещё раз позже.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="⬅️ К тарифам", callback_data="tariff:list")
+            ]])
+        )
+        await callback.answer("Техническая ошибка.", show_alert=True)
+        return
+
+    tariff = await get_tariff(tariff_code)
+    subscription = await get_active_subscription(callback.from_user.id)
+    expires_at = subscription.get("expires_at") if subscription else None
+    if expires_at:
+        try:
+            expires_text = datetime.fromisoformat(expires_at).strftime("%d.%m.%Y %H:%M")
+        except (ValueError, TypeError):
+            expires_text = str(expires_at)
+    else:
+        expires_text = "через 30 дней"
+
+    tariff_name = escape(tariff["name"] if tariff else tariff_code)
+    await callback.message.edit_text(
+        "🎉 <b>Подписка успешно оформлена!</b>\n\n"
+        f"📦 Тариф: <b>{tariff_name}</b>\n"
+        f"📅 Действует до: <b>{escape(expires_text)}</b>\n\n"
+        "Спасибо, что выбираешь NordKey!",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🛒 К тарифам", callback_data="tariff:list")
+        ]])
+    )
+    await callback.answer("Подписка оформлена!")
 
 
 # ==========================================
