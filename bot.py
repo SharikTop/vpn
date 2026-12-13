@@ -21,7 +21,9 @@ from database.db import (
     get_tariffs,
     get_tariff,
     get_active_subscription,
+    get_subscription_devices,
     purchase_tariff,
+    
 )
 
 from keyboards.reply import main_reply_keyboard
@@ -91,7 +93,171 @@ def format_money(kopecks: int) -> str:
 
     return f"{rubles:,}".replace(",", " ") + f",{remainder:02d} ₽"
 
+def format_subscription_date(date_string: str) -> str:
+    """Форматирует дату подписки с указанием времени UTC."""
 
+    try:
+        date_object = datetime.fromisoformat(date_string)
+        return date_object.strftime("%d.%m.%Y в %H:%M UTC")
+
+    except (ValueError, TypeError):
+        return "Неизвестно"
+
+
+def format_data_size(size_bytes: int) -> str:
+    """Преобразует байты в удобный формат."""
+
+    if size_bytes >= 1024 ** 3:
+        return f"{size_bytes / (1024 ** 3):.2f} ГБ"
+
+    if size_bytes >= 1024 ** 2:
+        return f"{size_bytes / (1024 ** 2):.2f} МБ"
+
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.2f} КБ"
+
+    return f"{size_bytes} Б"
+
+
+def subscription_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура управления подпиской."""
+
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="🔄 Обновить",
+                callback_data="subscription:refresh"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🛒 Тарифы",
+                callback_data="tariff:list"
+            )
+        ]
+    ])
+
+
+def subscription_empty_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура, если подписки нет."""
+
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="🛒 Выбрать тариф",
+                callback_data="tariff:list"
+            )
+        ]
+    ])
+
+
+async def get_subscription_text(telegram_id: int) -> str:
+    """Формирует информацию об активной подписке."""
+
+    subscription = await get_active_subscription(telegram_id)
+
+    if subscription is None:
+        return (
+            "📦 <b>Моя подписка NordKey</b>\n\n"
+            "🔴 <b>Активной подписки нет.</b>\n\n"
+            "Выбери подходящий тариф, чтобы получить "
+            "доступ к VPN NordKey."
+        )
+
+    # Название тарифа.
+    tariff_name = escape(subscription["tariff_name"])
+
+    # Даты подписки.
+    started_at = format_subscription_date(
+        subscription["started_at"]
+    )
+
+    expires_at = format_subscription_date(
+        subscription["expires_at"]
+    )
+
+    # Оставшееся время.
+    try:
+        expiration_date = datetime.fromisoformat(
+            subscription["expires_at"]
+        )
+
+        remaining_seconds = (
+            expiration_date - datetime.now(timezone.utc)
+        ).total_seconds()
+
+        remaining_days = max(
+            0,
+            int((remaining_seconds + 86399) // 86400)
+        )
+
+        if remaining_seconds <= 0:
+            remaining_text = "Подписка истекла"
+        elif remaining_days == 1:
+            remaining_text = "Остался 1 день"
+        elif 2 <= remaining_days <= 4:
+            remaining_text = f"Осталось {remaining_days} дня"
+        else:
+            remaining_text = f"Осталось {remaining_days} дней"
+
+    except (ValueError, TypeError):
+        remaining_text = "Неизвестно"
+
+    # Использованный трафик.
+    traffic_used = subscription.get("traffic_used_bytes") or 0
+    traffic_limit = subscription.get("period_traffic_limit")
+
+    if traffic_limit is None:
+        traffic_text = (
+            f"Использовано: {format_data_size(traffic_used)}\n"
+            "Лимит: Без ограничений"
+        )
+    else:
+        traffic_remaining = max(
+            0,
+            traffic_limit - traffic_used
+        )
+
+        traffic_percent = min(
+            100,
+            traffic_used / traffic_limit * 100
+        ) if traffic_limit > 0 else 0
+
+        traffic_text = (
+            f"Использовано: {format_data_size(traffic_used)}\n"
+            f"Осталось: {format_data_size(traffic_remaining)}\n"
+            f"Лимит: {format_data_size(traffic_limit)}\n"
+            f"Загрузка: {traffic_percent:.1f}%"
+        )
+
+    # Подключённые устройства.
+    devices = await get_subscription_devices(telegram_id)
+
+    devices_count = len(devices)
+    device_limit = subscription["device_limit"]
+
+    return (
+        "📦 <b>Моя подписка NordKey</b>\n\n"
+
+        "🟢 <b>Статус:</b> Активна\n"
+        f"💎 <b>Тариф:</b> {tariff_name}\n\n"
+
+        "<blockquote>"
+        "📅 <b>Начало подписки</b>\n"
+        f"{started_at}\n\n"
+        "⏳ <b>Окончание подписки</b>\n"
+        f"{expires_at}\n"
+        f"🕒 {remaining_text}"
+        "</blockquote>\n\n"
+
+        "🌐 <b>Использование трафика</b>\n"
+        f"{traffic_text}\n\n"
+
+        "📱 <b>Устройства</b>\n"
+        f"Подключено: {devices_count} из {device_limit}\n\n"
+
+        "<i>Данные обновляются по информации из базы NordKey.</i>"
+    )
 
 def tariffs_keyboard(tariffs: list[dict]) -> InlineKeyboardMarkup:
     """Создаёт минималистичную inline-клавиатуру тарифов."""
@@ -390,6 +556,60 @@ async def tariff_purchase_handler(callback: CallbackQuery):
     )
     await callback.answer("Подписка оформлена!")
 
+# ==========================================
+# КНОПКА: МОЯ ПОДПИСКА
+# ==========================================
+
+@dp.message(F.text == "📦 Моя подписка")
+async def my_subscription_handler(message: Message):
+    """Показывает информацию об активной подписке."""
+
+    text = await get_subscription_text(
+        message.from_user.id
+    )
+
+    subscription = await get_active_subscription(
+        message.from_user.id
+    )
+
+    keyboard = (
+        subscription_keyboard()
+        if subscription
+        else subscription_empty_keyboard()
+    )
+
+    await message.answer(
+        text,
+        reply_markup=keyboard
+    )
+
+
+@dp.callback_query(F.data == "subscription:refresh")
+async def subscription_refresh_handler(callback: CallbackQuery):
+    """Обновляет информацию о подписке."""
+
+    text = await get_subscription_text(
+        callback.from_user.id
+    )
+
+    subscription = await get_active_subscription(
+        callback.from_user.id
+    )
+
+    keyboard = (
+        subscription_keyboard()
+        if subscription
+        else subscription_empty_keyboard()
+    )
+
+    # Не редактируем сообщение, если данные не изменились.
+    if callback.message.text != text:
+        await callback.message.edit_text(
+            text,
+            reply_markup=keyboard
+        )
+
+    await callback.answer("Информация обновлена!")
 
 # ==========================================
 # КНОПКА: ПРОФИЛЬ

@@ -2,19 +2,10 @@
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 
 
-# ==========================================
-# ГЛАВНАЯ КЛАВИАТУРА NORDKEY
-# ==========================================
-
 def main_reply_keyboard() -> ReplyKeyboardMarkup:
-    """
-    Создаёт основную клавиатуру NordKey.
+    """Главная клавиатура NordKey."""
 
-    Клавиатура отображается внизу Telegram
-    и остаётся доступной пользователю.
-    """
-
-    keyboard = ReplyKeyboardMarkup(
+    return ReplyKeyboardMarkup(
         keyboard=[
             [
                 KeyboardButton(text="🛒 Купить VPN"),
@@ -28,16 +19,11 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
                 KeyboardButton(text="🌐 Сменить язык"),
                 KeyboardButton(text="ℹ️ О нас"),
             ],
+            [
+                KeyboardButton(text="📦 Моя подписка"),
+            ],
         ],
-
-        # Кнопки располагаются постоянно.
         resize_keyboard=True,
-
-        # Скрывать клавиатуру не нужно.
         is_persistent=True,
-
-        # Показываем удобное название поля ввода.
         input_field_placeholder="Выберите раздел NordKey..."
     )
-
-    return keyboard
