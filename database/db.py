@@ -2,7 +2,8 @@
 import logging
 import uuid
 
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -18,15 +19,60 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "bot.db"
 
+# Один месяц подписки — ровно 30 дней.
+SUBSCRIPTION_DURATION_DAYS = 30
+
+# Лимит START — 10 ГБ.
+# Используем двоичные гигабайты: 10 * 1024^3 байт.
+START_TRAFFIC_LIMIT = 10 * 1024 ** 3
+
 
 # ==========================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # ==========================================
 
 def get_current_time() -> str:
-    """Возвращает текущее время в формате UTC."""
+    """Возвращает текущее время UTC в ISO-формате."""
 
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def get_datetime_after_days(days: int, start_time: str | None = None) -> str:
+    """
+    Возвращает дату через указанное количество дней.
+
+    Если start_time передан, отсчёт ведётся от него.
+    Иначе используется текущее время.
+    """
+
+    if start_time:
+        start_date = datetime.fromisoformat(start_time)
+    else:
+        start_date = datetime.now(timezone.utc)
+
+    return (
+        start_date + timedelta(days=days)
+    ).isoformat(timespec="seconds")
+
+
+def validate_positive_integer(value: int, field_name: str) -> None:
+    """Проверяет, что значение является положительным целым числом."""
+
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{field_name} должно быть положительным целым числом.")
+
+
+@asynccontextmanager
+async def db_connection():
+    """
+    Открывает соединение с SQLite.
+
+    Включаем проверку внешних ключей для каждого соединения.
+    """
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("PRAGMA foreign_keys = ON")
+        yield db
 
 
 # ==========================================
@@ -35,16 +81,20 @@ def get_current_time() -> str:
 
 async def init_db() -> None:
     """
-    Создаёт необходимые таблицы NordKey.
+    Создаёт таблицы NordKey.
 
-    Существующие данные пользователей сохраняются.
+    Существующие данные пользователей, балансов,
+    пополнений и операций сохраняются.
     """
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with db_connection() as db:
 
-        # Таблица пользователей.
+        # ----------------------------------
+        # ПОЛЬЗОВАТЕЛИ
+        # ----------------------------------
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,52 +112,40 @@ async def init_db() -> None:
             ON users (telegram_id)
         """)
 
-        # Заявки на пополнение баланса.
+        # ----------------------------------
+        # ЗАЯВКИ НА ПОПОЛНЕНИЕ
+        # ----------------------------------
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS deposits (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-
                 deposit_id TEXT NOT NULL UNIQUE,
-
                 telegram_id INTEGER NOT NULL,
-
-                amount INTEGER NOT NULL
-                    CHECK (amount > 0),
-
+                amount INTEGER NOT NULL CHECK (amount > 0),
                 status TEXT NOT NULL DEFAULT 'pending'
                     CHECK (status IN ('pending', 'paid', 'cancelled')),
-
                 provider_payment_id TEXT UNIQUE,
-
                 created_at TEXT NOT NULL,
-
                 paid_at TEXT,
-
                 FOREIGN KEY (telegram_id)
                     REFERENCES users (telegram_id)
             )
         """)
 
-        # История финансовых операций.
+        # ----------------------------------
+        # ИСТОРИЯ ФИНАНСОВЫХ ОПЕРАЦИЙ
+        # ----------------------------------
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS transactions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-
                 telegram_id INTEGER NOT NULL,
-
                 transaction_type TEXT NOT NULL,
-
-                amount INTEGER NOT NULL
-                    CHECK (amount > 0),
-
+                amount INTEGER NOT NULL CHECK (amount > 0),
                 description TEXT,
-
                 deposit_id TEXT UNIQUE,
-
                 provider_payment_id TEXT UNIQUE,
-
                 created_at TEXT NOT NULL,
-
                 FOREIGN KEY (telegram_id)
                     REFERENCES users (telegram_id)
             )
@@ -117,6 +155,259 @@ async def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_transactions_user
             ON transactions (telegram_id, created_at)
         """)
+
+        # ----------------------------------
+        # ТАРИФЫ NORDKEY
+        # ----------------------------------
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS tariffs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                code TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+
+                price INTEGER NOT NULL DEFAULT 0
+                    CHECK (price >= 0),
+
+                duration_days INTEGER NOT NULL
+                    CHECK (duration_days > 0),
+
+                device_limit INTEGER NOT NULL
+                    CHECK (device_limit > 0),
+
+                traffic_limit_bytes INTEGER,
+
+                server_access TEXT NOT NULL
+                    CHECK (
+                        server_access IN (
+                            'basic',
+                            'extended',
+                            'all'
+                        )
+                    ),
+
+                is_active INTEGER NOT NULL DEFAULT 1
+                    CHECK (is_active IN (0, 1)),
+
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+        # ----------------------------------
+        # ПОДПИСКИ ПОЛЬЗОВАТЕЛЕЙ
+        # ----------------------------------
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                telegram_id INTEGER NOT NULL,
+
+                tariff_code TEXT NOT NULL,
+
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK (
+                        status IN (
+                            'active',
+                            'expired',
+                            'cancelled'
+                        )
+                    ),
+
+                started_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+
+                FOREIGN KEY (telegram_id)
+                    REFERENCES users (telegram_id),
+
+                FOREIGN KEY (tariff_code)
+                    REFERENCES tariffs (code)
+            )
+        """)
+
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_subscriptions_user
+            ON subscriptions (telegram_id, status)
+        """)
+
+        # У пользователя может быть только одна активная подписка.
+        await db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_subscription
+            ON subscriptions (telegram_id)
+            WHERE status = 'active'
+        """)
+
+        # ----------------------------------
+        # 30-ДНЕВНЫЕ ПЕРИОДЫ ПОДПИСКИ
+        # ----------------------------------
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS subscription_periods (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                subscription_id INTEGER NOT NULL,
+
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+
+                traffic_limit_bytes INTEGER,
+
+                traffic_used_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (traffic_used_bytes >= 0),
+
+                created_at TEXT NOT NULL,
+
+                FOREIGN KEY (subscription_id)
+                    REFERENCES subscriptions (id)
+                    ON DELETE CASCADE,
+
+                UNIQUE (subscription_id, starts_at)
+            )
+        """)
+
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_subscription_periods
+            ON subscription_periods (subscription_id, starts_at)
+        """)
+
+        # ----------------------------------
+        # УСТРОЙСТВА ПОЛЬЗОВАТЕЛЕЙ
+        # ----------------------------------
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS subscription_devices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                subscription_id INTEGER NOT NULL,
+
+                device_key TEXT NOT NULL,
+
+                external_client_id TEXT,
+
+                label TEXT,
+
+                is_active INTEGER NOT NULL DEFAULT 1
+                    CHECK (is_active IN (0, 1)),
+
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+
+                FOREIGN KEY (subscription_id)
+                    REFERENCES subscriptions (id)
+                    ON DELETE CASCADE,
+
+                UNIQUE (subscription_id, device_key)
+            )
+        """)
+
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_subscription_devices
+            ON subscription_devices (subscription_id, is_active)
+        """)
+
+        # ----------------------------------
+        # УЧЁТ ТРАФИКА
+        # ----------------------------------
+
+        # Каждая запись — отдельное обновление статистики.
+        # source_event_id защищает от повторного учёта
+        # одного и того же события от внешней системы.
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS traffic_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                subscription_id INTEGER NOT NULL,
+                period_id INTEGER NOT NULL,
+
+                upload_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (upload_bytes >= 0),
+
+                download_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (download_bytes >= 0),
+
+                source_event_id TEXT UNIQUE,
+
+                recorded_at TEXT NOT NULL,
+
+                FOREIGN KEY (subscription_id)
+                    REFERENCES subscriptions (id)
+                    ON DELETE CASCADE,
+
+                FOREIGN KEY (period_id)
+                    REFERENCES subscription_periods (id)
+                    ON DELETE CASCADE
+            )
+        """)
+
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_traffic_period
+            ON traffic_usage (period_id, recorded_at)
+        """)
+
+        # ----------------------------------
+        # ДОБАВЛЕНИЕ СТАРТОВЫХ ТАРИФОВ
+        # ----------------------------------
+
+        current_time = get_current_time()
+
+        tariffs = [
+            (
+                "START",
+                "START",
+                0,
+                30,
+                1,
+                START_TRAFFIC_LIMIT,
+                "basic",
+                current_time,
+                current_time,
+            ),
+            (
+                "STANDARD",
+                "STANDARD",
+                30000,
+                30,
+                3,
+                None,
+                "extended",
+                current_time,
+                current_time,
+            ),
+            (
+                "PREMIUM",
+                "PREMIUM",
+                150000,
+                30,
+                5,
+                None,
+                "all",
+                current_time,
+                current_time,
+            ),
+        ]
+
+        # INSERT OR IGNORE сохраняет изменения тарифов,
+        # если они будут сделаны позднее через админ-панель.
+        await db.executemany("""
+            INSERT OR IGNORE INTO tariffs (
+                code,
+                name,
+                price,
+                duration_days,
+                device_limit,
+                traffic_limit_bytes,
+                server_access,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, tariffs)
 
         await db.commit()
 
@@ -132,15 +423,11 @@ async def register_user(
     username: str | None,
     first_name: str | None
 ) -> bool:
-    """
-    Регистрирует пользователя или обновляет его данные.
-
-    Возвращает True, если пользователь новый.
-    """
+    """Регистрирует пользователя или обновляет его данные."""
 
     current_time = get_current_time()
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with db_connection() as db:
 
         cursor = await db.execute(
             "SELECT id FROM users WHERE telegram_id = ?",
@@ -200,7 +487,7 @@ async def register_user(
 async def get_user(telegram_id: int) -> dict | None:
     """Возвращает данные пользователя."""
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with db_connection() as db:
 
         db.row_factory = aiosqlite.Row
 
@@ -220,13 +507,9 @@ async def get_user(telegram_id: int) -> dict | None:
 # ==========================================
 
 async def get_balance(telegram_id: int) -> int | None:
-    """
-    Возвращает баланс пользователя в копейках.
+    """Возвращает баланс пользователя в копейках."""
 
-    None означает, что пользователь не найден.
-    """
-
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with db_connection() as db:
 
         cursor = await db.execute("""
             SELECT balance
@@ -237,6 +520,794 @@ async def get_balance(telegram_id: int) -> int | None:
         result = await cursor.fetchone()
 
         return result[0] if result else None
+
+
+# ==========================================
+# ПОЛУЧЕНИЕ ТАРИФОВ
+# ==========================================
+
+async def get_tariffs(active_only: bool = True) -> list[dict]:
+    """Возвращает список тарифов NordKey."""
+
+    async with db_connection() as db:
+
+        db.row_factory = aiosqlite.Row
+
+        if active_only:
+            query = """
+                SELECT *
+                FROM tariffs
+                WHERE is_active = 1
+                ORDER BY price ASC
+            """
+            cursor = await db.execute(query)
+
+        else:
+            cursor = await db.execute("""
+                SELECT *
+                FROM tariffs
+                ORDER BY price ASC
+            """)
+
+        rows = await cursor.fetchall()
+
+        return [dict(row) for row in rows]
+
+
+async def get_tariff(tariff_code: str) -> dict | None:
+    """Возвращает один тариф по его коду."""
+
+    async with db_connection() as db:
+
+        db.row_factory = aiosqlite.Row
+
+        cursor = await db.execute("""
+            SELECT *
+            FROM tariffs
+            WHERE code = ?
+        """, (tariff_code.upper(),))
+
+        tariff = await cursor.fetchone()
+
+        return dict(tariff) if tariff else None
+
+
+# ==========================================
+# ПОЛУЧЕНИЕ АКТИВНОЙ ПОДПИСКИ
+# ==========================================
+
+async def get_active_subscription(
+    telegram_id: int
+) -> dict | None:
+    """Возвращает активную подписку и её текущий период."""
+
+    current_time = get_current_time()
+
+    async with db_connection() as db:
+
+        db.row_factory = aiosqlite.Row
+
+        cursor = await db.execute("""
+            SELECT
+                s.id AS subscription_id,
+                s.telegram_id,
+                s.tariff_code,
+                s.status,
+                s.started_at,
+                s.expires_at,
+
+                t.name AS tariff_name,
+                t.price,
+                t.duration_days,
+                t.device_limit,
+                t.traffic_limit_bytes,
+                t.server_access,
+
+                p.id AS period_id,
+                p.starts_at AS period_starts_at,
+                p.ends_at AS period_ends_at,
+                p.traffic_limit_bytes AS period_traffic_limit,
+                p.traffic_used_bytes
+
+            FROM subscriptions s
+
+            JOIN tariffs t
+                ON t.code = s.tariff_code
+
+            LEFT JOIN subscription_periods p
+                ON p.subscription_id = s.id
+                AND p.starts_at <= ?
+                AND p.ends_at > ?
+
+            WHERE s.telegram_id = ?
+                AND s.status = 'active'
+                AND s.expires_at > ?
+
+            ORDER BY p.starts_at DESC
+            LIMIT 1
+        """, (
+            current_time,
+            current_time,
+            telegram_id,
+            current_time
+        ))
+
+        subscription = await cursor.fetchone()
+
+        return dict(subscription) if subscription else None
+
+
+# ==========================================
+# ПОКУПКА И ПРОДЛЕНИЕ ТАРИФА
+# ==========================================
+
+async def purchase_tariff(
+    telegram_id: int,
+    tariff_code: str
+) -> dict:
+    """
+    Покупает тариф за внутренний баланс.
+
+    Если у пользователя уже есть активный тариф:
+    - разрешено продление только того же тарифа;
+    - дополнительные 30 дней добавляются к окончанию
+      текущей подписки.
+
+    Если подписки нет:
+    - создаётся новая подписка на 30 дней.
+
+    Списание денег, создание подписки и запись операции
+    происходят в одной SQLite-транзакции.
+
+    ВНИМАНИЕ:
+    Функция не выдаёт реальный VLESS-ключ.
+    Для этого позже будет подключена 3X-UI.
+    """
+
+    tariff_code = tariff_code.upper()
+    current_time = get_current_time()
+
+    async with db_connection() as db:
+
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+
+            # Проверяем наличие пользователя.
+            cursor = await db.execute("""
+                SELECT balance
+                FROM users
+                WHERE telegram_id = ?
+            """, (telegram_id,))
+
+            user = await cursor.fetchone()
+
+            if user is None:
+                raise ValueError("Пользователь не найден.")
+
+            balance = user[0]
+
+            # Получаем тариф.
+            cursor = await db.execute("""
+                SELECT *
+                FROM tariffs
+                WHERE code = ?
+                    AND is_active = 1
+            """, (tariff_code,))
+
+            tariff = await cursor.fetchone()
+
+            if tariff is None:
+                raise ValueError("Тариф не найден или отключён.")
+
+            (
+                tariff_id,
+                code,
+                name,
+                price,
+                duration_days,
+                device_limit,
+                traffic_limit_bytes,
+                server_access,
+                is_active,
+                created_at,
+                updated_at
+            ) = tariff
+
+            # Проверяем существующую активную подписку.
+            cursor = await db.execute("""
+                SELECT id, tariff_code, expires_at
+                FROM subscriptions
+                WHERE telegram_id = ?
+                    AND status = 'active'
+                LIMIT 1
+            """, (telegram_id,))
+
+            active_subscription = await cursor.fetchone()
+
+            # Если подписка уже закончилась,
+            # меняем её статус на expired.
+            if (
+                active_subscription is not None
+                and active_subscription[2] <= current_time
+            ):
+                await db.execute("""
+                    UPDATE subscriptions
+                    SET status = 'expired',
+                        updated_at = ?
+                    WHERE id = ?
+                """, (
+                    current_time,
+                    active_subscription[0]
+                ))
+
+                active_subscription = None
+
+            # Пока разрешено только продление того же тарифа.
+            if (
+                active_subscription is not None
+                and active_subscription[1] != tariff_code
+            ):
+                raise ValueError(
+                    "У тебя уже действует другой тариф. "
+                    "Смена тарифа пока не поддерживается."
+                )
+
+            # Проверяем баланс.
+            if balance < price:
+                raise ValueError(
+                    "Недостаточно средств на балансе."
+                )
+
+            # Списываем стоимость тарифа.
+            if price > 0:
+
+                await db.execute("""
+                    UPDATE users
+                    SET balance = balance - ?,
+                        updated_at = ?
+                    WHERE telegram_id = ?
+                """, (
+                    price,
+                    current_time,
+                    telegram_id
+                ))
+
+            # ----------------------------------
+            # ПРОДЛЕНИЕ СУЩЕСТВУЮЩЕЙ ПОДПИСКИ
+            # ----------------------------------
+
+            if active_subscription is not None:
+
+                subscription_id = active_subscription[0]
+
+                # Продление начинается от текущей даты окончания,
+                # а не от момента покупки.
+                period_start = active_subscription[2]
+
+                period_end = get_datetime_after_days(
+                    duration_days,
+                    period_start
+                )
+
+                await db.execute("""
+                    UPDATE subscriptions
+                    SET expires_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                """, (
+                    period_end,
+                    current_time,
+                    subscription_id
+                ))
+
+                is_extension = True
+
+            # ----------------------------------
+            # СОЗДАНИЕ НОВОЙ ПОДПИСКИ
+            # ----------------------------------
+
+            else:
+
+                period_start = current_time
+
+                period_end = get_datetime_after_days(
+                    duration_days,
+                    period_start
+                )
+
+                cursor = await db.execute("""
+                    INSERT INTO subscriptions (
+                        telegram_id,
+                        tariff_code,
+                        status,
+                        started_at,
+                        expires_at,
+                        created_at,
+                        updated_at
+                    )
+                    VALUES (?, ?, 'active', ?, ?, ?, ?)
+                """, (
+                    telegram_id,
+                    tariff_code,
+                    period_start,
+                    period_end,
+                    current_time,
+                    current_time
+                ))
+
+                subscription_id = cursor.lastrowid
+
+                is_extension = False
+
+            # ----------------------------------
+            # СОЗДАНИЕ НОВОГО 30-ДНЕВНОГО ПЕРИОДА
+            # ----------------------------------
+
+            # При раннем продлении новый период начинается
+            # после окончания предыдущего.
+            # Поэтому оставшийся трафик не теряется.
+
+            await db.execute("""
+                INSERT INTO subscription_periods (
+                    subscription_id,
+                    starts_at,
+                    ends_at,
+                    traffic_limit_bytes,
+                    traffic_used_bytes,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, 0, ?)
+            """, (
+                subscription_id,
+                period_start,
+                period_end,
+                traffic_limit_bytes,
+                current_time
+            ))
+
+            # ----------------------------------
+            # ЗАПИСЬ ФИНАНСОВОЙ ОПЕРАЦИИ
+            # ----------------------------------
+
+            # Бесплатный START не создаёт финансовую
+            # операцию с нулевой суммой.
+            if price > 0:
+
+                description = (
+                    f"Покупка тарифа {name}"
+                    if not is_extension
+                    else f"Продление тарифа {name}"
+                )
+
+                await db.execute("""
+                    INSERT INTO transactions (
+                        telegram_id,
+                        transaction_type,
+                        amount,
+                        description,
+                        created_at
+                    )
+                    VALUES (?, 'purchase', ?, ?, ?)
+                """, (
+                    telegram_id,
+                    price,
+                    description,
+                    current_time
+                ))
+
+            await db.commit()
+
+            logger.info(
+                "Тариф %s активирован: user=%s, subscription=%s",
+                tariff_code,
+                telegram_id,
+                subscription_id
+            )
+
+            return {
+                "subscription_id": subscription_id,
+                "tariff_code": tariff_code,
+                "tariff_name": name,
+                "price": price,
+                "expires_at": period_end,
+                "is_extension": is_extension,
+                "device_limit": device_limit,
+                "traffic_limit_bytes": traffic_limit_bytes,
+                "server_access": server_access,
+            }
+
+        except Exception:
+            await db.rollback()
+            raise
+
+
+# ==========================================
+# ПОЛУЧЕНИЕ УСТРОЙСТВ ПОДПИСКИ
+# ==========================================
+
+async def get_subscription_devices(
+    telegram_id: int
+) -> list[dict]:
+    """Возвращает устройства текущей активной подписки."""
+
+    subscription = await get_active_subscription(telegram_id)
+
+    if subscription is None:
+        return []
+
+    async with db_connection() as db:
+
+        db.row_factory = aiosqlite.Row
+
+        cursor = await db.execute("""
+            SELECT *
+            FROM subscription_devices
+            WHERE subscription_id = ?
+                AND is_active = 1
+            ORDER BY id ASC
+        """, (subscription["subscription_id"],))
+
+        devices = await cursor.fetchall()
+
+        return [dict(device) for device in devices]
+
+
+# ==========================================
+# ДОБАВЛЕНИЕ УСТРОЙСТВА
+# ==========================================
+
+async def add_subscription_device(
+    telegram_id: int,
+    device_key: str,
+    label: str | None = None,
+    external_client_id: str | None = None
+) -> int:
+    """
+    Добавляет устройство в активную подписку.
+
+    Количество устройств ограничивается тарифом.
+
+    device_key должен быть уникальным идентификатором
+    устройства, полученным из будущей интеграции с 3X-UI.
+    """
+
+    if not device_key or not device_key.strip():
+        raise ValueError("Не указан идентификатор устройства.")
+
+    current_time = get_current_time()
+
+    async with db_connection() as db:
+
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+
+            cursor = await db.execute("""
+                SELECT
+                    s.id,
+                    t.device_limit
+                FROM subscriptions s
+                JOIN tariffs t
+                    ON t.code = s.tariff_code
+                WHERE s.telegram_id = ?
+                    AND s.status = 'active'
+                    AND s.expires_at > ?
+                LIMIT 1
+            """, (
+                telegram_id,
+                current_time
+            ))
+
+            subscription = await cursor.fetchone()
+
+            if subscription is None:
+                raise ValueError("У пользователя нет активной подписки.")
+
+            subscription_id, device_limit = subscription
+
+            # Проверяем, не было ли устройство добавлено раньше.
+            cursor = await db.execute("""
+                SELECT id, is_active
+                FROM subscription_devices
+                WHERE subscription_id = ?
+                    AND device_key = ?
+            """, (
+                subscription_id,
+                device_key
+            ))
+
+            existing_device = await cursor.fetchone()
+
+            if existing_device is not None:
+
+                device_id, is_active = existing_device
+
+                if is_active:
+                    await db.execute("""
+                        UPDATE subscription_devices
+                        SET label = ?,
+                            external_client_id = ?,
+                            last_seen_at = ?
+                        WHERE id = ?
+                    """, (
+                        label,
+                        external_client_id,
+                        current_time,
+                        device_id
+                    ))
+
+                    await db.commit()
+                    return device_id
+
+            # Считаем уже подключённые устройства.
+            cursor = await db.execute("""
+                SELECT COUNT(*)
+                FROM subscription_devices
+                WHERE subscription_id = ?
+                    AND is_active = 1
+            """, (subscription_id,))
+
+            active_count = (await cursor.fetchone())[0]
+
+            if active_count >= device_limit:
+                raise ValueError(
+                    "Достигнут лимит устройств твоего тарифа."
+                )
+
+            # Возвращаем ранее отключённое устройство.
+            if existing_device is not None:
+
+                device_id = existing_device[0]
+
+                await db.execute("""
+                    UPDATE subscription_devices
+                    SET is_active = 1,
+                        label = ?,
+                        external_client_id = ?,
+                        last_seen_at = ?
+                    WHERE id = ?
+                """, (
+                    label,
+                    external_client_id,
+                    current_time,
+                    device_id
+                ))
+
+            # Добавляем новое устройство.
+            else:
+
+                cursor = await db.execute("""
+                    INSERT INTO subscription_devices (
+                        subscription_id,
+                        device_key,
+                        external_client_id,
+                        label,
+                        is_active,
+                        first_seen_at,
+                        last_seen_at
+                    )
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                """, (
+                    subscription_id,
+                    device_key,
+                    external_client_id,
+                    label,
+                    current_time,
+                    current_time
+                ))
+
+                device_id = cursor.lastrowid
+
+            await db.commit()
+
+            return device_id
+
+        except Exception:
+            await db.rollback()
+            raise
+
+
+# ==========================================
+# ОТКЛЮЧЕНИЕ УСТРОЙСТВА
+# ==========================================
+
+async def remove_subscription_device(
+    telegram_id: int,
+    device_id: int
+) -> bool:
+    """Отключает устройство от активной подписки."""
+
+    current_time = get_current_time()
+
+    async with db_connection() as db:
+
+        cursor = await db.execute("""
+            UPDATE subscription_devices
+            SET is_active = 0,
+                last_seen_at = ?
+            WHERE id = ?
+                AND subscription_id IN (
+                    SELECT id
+                    FROM subscriptions
+                    WHERE telegram_id = ?
+                )
+                AND is_active = 1
+        """, (
+            current_time,
+            device_id,
+            telegram_id
+        ))
+
+        await db.commit()
+
+        return cursor.rowcount == 1
+
+
+# ==========================================
+# УЧЁТ ТРАФИКА
+# ==========================================
+
+async def record_traffic_usage(
+    telegram_id: int,
+    upload_bytes: int,
+    download_bytes: int,
+    source_event_id: str | None = None
+) -> dict:
+    """
+    Записывает использованный трафик.
+
+    upload_bytes и download_bytes — прирост трафика
+    с момента предыдущего обновления статистики.
+
+    source_event_id — уникальный ID события от внешней
+    системы. Он защищает от повторного учёта одного события.
+
+    Функция ведёт учёт, но сама по себе не блокирует
+    интернет при достижении лимита. Это будет реализовано
+    через интеграцию с 3X-UI.
+    """
+
+    if (
+        not isinstance(upload_bytes, int)
+        or isinstance(upload_bytes, bool)
+        or upload_bytes < 0
+    ):
+        raise ValueError("Некорректное значение upload_bytes.")
+
+    if (
+        not isinstance(download_bytes, int)
+        or isinstance(download_bytes, bool)
+        or download_bytes < 0
+    ):
+        raise ValueError("Некорректное значение download_bytes.")
+
+    if upload_bytes + download_bytes <= 0:
+        raise ValueError("Объём трафика должен быть больше нуля.")
+
+    current_time = get_current_time()
+
+    async with db_connection() as db:
+
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+
+            # Находим активную подписку.
+            cursor = await db.execute("""
+                SELECT id
+                FROM subscriptions
+                WHERE telegram_id = ?
+                    AND status = 'active'
+                    AND expires_at > ?
+                LIMIT 1
+            """, (
+                telegram_id,
+                current_time
+            ))
+
+            subscription = await cursor.fetchone()
+
+            if subscription is None:
+                raise ValueError("Активная подписка не найдена.")
+
+            subscription_id = subscription[0]
+
+            # Находим текущий 30-дневный период.
+            cursor = await db.execute("""
+                SELECT
+                    id,
+                    traffic_limit_bytes,
+                    traffic_used_bytes
+                FROM subscription_periods
+                WHERE subscription_id = ?
+                    AND starts_at <= ?
+                    AND ends_at > ?
+                ORDER BY starts_at DESC
+                LIMIT 1
+            """, (
+                subscription_id,
+                current_time,
+                current_time
+            ))
+
+            period = await cursor.fetchone()
+
+            if period is None:
+                raise ValueError("Текущий период подписки не найден.")
+
+            period_id, traffic_limit, traffic_used = period
+
+            # Проверяем, не учитывали ли это событие раньше.
+            if source_event_id:
+
+                cursor = await db.execute("""
+                    SELECT id
+                    FROM traffic_usage
+                    WHERE source_event_id = ?
+                """, (source_event_id,))
+
+                if await cursor.fetchone():
+                    await db.rollback()
+
+                    return {
+                        "duplicate": True,
+                        "used_bytes": traffic_used,
+                        "limit_bytes": traffic_limit,
+                        "within_limit": (
+                            traffic_limit is None
+                            or traffic_used <= traffic_limit
+                        )
+                    }
+
+            # Записываем событие трафика.
+            await db.execute("""
+                INSERT INTO traffic_usage (
+                    subscription_id,
+                    period_id,
+                    upload_bytes,
+                    download_bytes,
+                    source_event_id,
+                    recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                subscription_id,
+                period_id,
+                upload_bytes,
+                download_bytes,
+                source_event_id,
+                current_time
+            ))
+
+            # Обновляем общий использованный трафик периода.
+            total_increment = upload_bytes + download_bytes
+
+            await db.execute("""
+                UPDATE subscription_periods
+                SET traffic_used_bytes = traffic_used_bytes + ?
+                WHERE id = ?
+            """, (
+                total_increment,
+                period_id
+            ))
+
+            new_usage = traffic_used + total_increment
+
+            within_limit = (
+                traffic_limit is None
+                or new_usage <= traffic_limit
+            )
+
+            await db.commit()
+
+            return {
+                "duplicate": False,
+                "used_bytes": new_usage,
+                "limit_bytes": traffic_limit,
+                "within_limit": within_limit
+            }
+
+        except Exception:
+            await db.rollback()
+            raise
 
 
 # ==========================================
@@ -254,19 +1325,16 @@ async def create_deposit(
 
     Например:
         10000 = 100 рублей.
-
-    Возвращает уникальный ID заявки.
     """
 
-    if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
-        raise ValueError("Сумма пополнения должна быть положительным целым числом копеек.")
+    validate_positive_integer(amount, "Сумма пополнения")
 
     deposit_id = uuid.uuid4().hex
     current_time = get_current_time()
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with db_connection() as db:
 
-        cursor = await db.execute("""
+        await db.execute("""
             INSERT INTO deposits (
                 deposit_id,
                 telegram_id,
@@ -304,22 +1372,19 @@ async def confirm_deposit(
     """
     Подтверждает оплату и зачисляет деньги пользователю.
 
-    ВАЖНО:
-    Вызывать эту функцию можно только после проверки
-    подлинного уведомления от платёжного провайдера.
+    Вызывать можно только после проверки подлинного
+    уведомления от платёжного провайдера.
 
-    Возвращает:
-        True  — деньги успешно зачислены.
-        False — заявка уже была оплачена.
+    True — деньги зачислены.
+    False — заявка уже была оплачена.
     """
 
     if not deposit_id or not provider_payment_id:
         raise ValueError("Не указан ID заявки или платежа.")
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with db_connection() as db:
 
         try:
-            # Блокируем конкурирующие операции записи.
             await db.execute("BEGIN IMMEDIATE")
 
             cursor = await db.execute("""
@@ -335,7 +1400,6 @@ async def confirm_deposit(
 
             telegram_id, amount, status = deposit
 
-            # Защита от повторного зачисления.
             if status == "paid":
                 await db.rollback()
                 return False
@@ -345,7 +1409,6 @@ async def confirm_deposit(
 
             current_time = get_current_time()
 
-            # Зачисляем средства на баланс.
             cursor = await db.execute("""
                 UPDATE users
                 SET balance = balance + ?,
@@ -360,7 +1423,6 @@ async def confirm_deposit(
             if cursor.rowcount != 1:
                 raise ValueError("Пользователь не найден.")
 
-            # Записываем операцию в историю.
             await db.execute("""
                 INSERT INTO transactions (
                     telegram_id,
@@ -381,7 +1443,6 @@ async def confirm_deposit(
                 current_time
             ))
 
-            # Отмечаем заявку как оплаченную.
             await db.execute("""
                 UPDATE deposits
                 SET status = 'paid',
@@ -394,7 +1455,6 @@ async def confirm_deposit(
                 deposit_id
             ))
 
-            # Все изменения фиксируются одной транзакцией.
             await db.commit()
 
             logger.info(
@@ -406,7 +1466,6 @@ async def confirm_deposit(
             return True
 
         except Exception:
-            # При любой ошибке отменяем все изменения.
             await db.rollback()
             raise
 
@@ -419,14 +1478,11 @@ async def get_transactions(
     telegram_id: int,
     limit: int = 10
 ) -> list[dict]:
-    """
-    Возвращает последние финансовые операции пользователя.
-    """
+    """Возвращает последние финансовые операции пользователя."""
 
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-        raise ValueError("Лимит должен быть положительным целым числом.")
+    validate_positive_integer(limit, "Лимит")
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with db_connection() as db:
 
         db.row_factory = aiosqlite.Row
 
