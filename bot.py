@@ -1,7 +1,7 @@
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 
 from aiogram import Bot, Dispatcher, F
