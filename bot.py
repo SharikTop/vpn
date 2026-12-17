@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring
+from services import info, monitoring, finance
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -1186,6 +1186,7 @@ async def admin_handler(message: Message):
         "/admin_backup — локальная резервная копия",
         "/admin_referrals — сводка приглашений",
         "/admin_status — состояние сервиса",
+        "/admin_finance — финансовая аналитика",
         "/admin_maintenance ON/OFF CONFIRM — режим техработ",
         "/admin_servers — серверы и состояние",
         "/admin_server ID ON/OFF CONFIRM — включить/отключить дополнительный сервер",
@@ -1199,6 +1200,7 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="Серверы", callback_data="owner:servers")],
         [InlineKeyboardButton(text="Состояние", callback_data="owner:status"),
          InlineKeyboardButton(text="Техработы", callback_data="owner:maintenance")],
+        [InlineKeyboardButton(text="Финансы", callback_data="owner:finance")],
     ]))
 
 
@@ -1279,6 +1281,140 @@ def admin_number(value: str, maximum: int = 2**63 - 1) -> int | None:
         return None
     number = int(value)
     return number if 0 < number <= maximum else None
+
+
+def signed_money(amount):
+    return ("−" if amount < 0 else "") + format_money(abs(amount))
+
+
+async def finance_screen(period="30"):
+    stats = await finance.summary(period)
+    wallet, cash = stats["wallet"], stats["cash"]
+    def amounts(source, kind):
+        row = source.get(kind, {})
+        return row.get("count",0), row.get("sum",0)
+    income_count, income = amounts(cash,"income")
+    expense_count, expense = amounts(cash,"expense")
+    purchases, spent = amounts(wallet,"purchase")
+    credit_count, credit = amounts(wallet,"test_credit")
+    debit_count, debit = amounts(wallet,"test_debit")
+    deposits, deposit_sum = stats["paid_deposits"]
+    pending, pending_sum = stats["pending"]
+    label = {"7":"7 дней","30":"30 дней","all":"Всё время"}[period]
+    lines = [section_title("Финансы"), f"Период: <b>{label}</b> · UTC", "",
+             "<b>Денежный журнал (ручной учёт)</b>",
+             f"Поступления: {format_money(income)} · {income_count} записей",
+             f"Расходы: {format_money(expense)} · {expense_count} записей",
+             f"Денежный результат: <b>{signed_money(income-expense)}</b>",
+             "<i>Только внесённые владельцем записи, не бухгалтерская прибыль. Платёжная система не подключена.</i>",
+             "", "<b>Внутренний баланс — не выручка</b>",
+             f"Покупки и продления: {purchases} · {format_money(spent)}",
+             f"Уникальных покупателей: {stats['buyers']}",
+             f"Тестовые начисления: {credit_count} · {format_money(credit)}",
+             f"Тестовые списания: {debit_count} · {format_money(debit)}",
+             f"Пополнения со статусом paid: {deposits} · {format_money(deposit_sum)}",
+             "<i>История БД не подтверждает реальный платёж и не разделяет покупки по источнику средств.</i>",
+             "", "<b>На текущий момент</b>",
+             f"Баланс всех пользователей: {format_money(stats['balance'])}",
+             f"Ожидающие пополнения: {pending} · {format_money(pending_sum)}",
+             "Активные тарифы: " + " · ".join(f"{code}: {stats['active'].get(code,0)}" for code in ("START","STANDARD","PREMIUM"))]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=("✓ " if period==key else "")+name,callback_data="owner:finance:"+key)
+         for key,name in (("7","7 дней"),("30","30 дней"),("all","Всё время"))],
+        [InlineKeyboardButton(text="Денежный журнал",callback_data="owner:ledger:1")],
+    ])
+    return "\n".join(lines),kb
+
+
+async def ledger_screen(page=1):
+    rows,total = await finance.recent_entries(page)
+    pages = max(1,(total+finance.PAGE_SIZE-1)//finance.PAGE_SIZE)
+    if page > pages:
+        page = pages
+        rows,total = await finance.recent_entries(page)
+    lines = [section_title("Денежный журнал"),f"Страница {page}/{pages} · записей: {total}",""]
+    for entry_id,kind,amount,note,created,voided in rows:
+        label = "Поступление" if kind=="income" else "Расход"
+        suffix = " · отменена" if voided else ""
+        lines += [f"<b>#{entry_id}</b> · {label} · {format_money(amount)}{suffix}",
+                  escape(created[:10])+" · "+escape(note)]
+    if not rows:
+        lines.append("Пока нет записей.")
+    lines += ["", "/admin_expense СУММА ОПИСАНИЕ CONFIRM — расход",
+              "/admin_income СУММА ОПИСАНИЕ CONFIRM — фактически полученные деньги (ручная запись)",
+              "/admin_finance_void ID CONFIRM — исправить ошибочную запись",
+              "<i>Журнал не меняет балансы, не принимает платежи и не выполняет возвраты. Не записывай тестовые деньги.</i>"]
+    nav=[]
+    if page>1:
+        nav.append(InlineKeyboardButton(text="‹ Назад",callback_data=f"owner:ledger:{page-1}"))
+    if page<pages:
+        nav.append(InlineKeyboardButton(text="Далее ›",callback_data=f"owner:ledger:{page+1}"))
+    kb = InlineKeyboardMarkup(inline_keyboard=([nav] if nav else [])+[
+        [InlineKeyboardButton(text="‹ Финансы",callback_data="owner:finance:30")]])
+    return "\n".join(lines),kb
+
+
+@dp.message(Command("admin_finance"))
+async def admin_finance_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    period=args[1].lower() if len(args)==2 else "30"
+    if len(args)>2 or period not in finance.PERIODS:
+        await message.answer("Формат: /admin_finance [7|30|all].")
+        return
+    text,kb=await finance_screen(period)
+    await message.answer(text,reply_markup=kb)
+
+
+@dp.message(Command("admin_ledger"))
+async def admin_ledger_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    page=admin_number(args[1],1000000) if len(args)==2 else 1
+    if len(args)>2 or not page:
+        await message.answer("Формат: /admin_ledger [страница].")
+        return
+    text,kb=await ledger_screen(page)
+    await message.answer(text,reply_markup=kb)
+
+
+@dp.message(Command("admin_expense","admin_income"))
+async def admin_finance_entry_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split(maxsplit=2)
+    kind="expense" if args and args[0].split("@")[0]=="/admin_expense" else "income"
+    note, sep, confirmation = args[2].rpartition(" ") if len(args)==3 else ("","","")
+    if confirmation!="CONFIRM" or not note.strip():
+        await message.answer("Формат: /admin_"+kind+" СУММА ОПИСАНИЕ CONFIRM. Только реальные деньги; баланс не изменится.")
+        return
+    try:
+        amount=finance.parse_amount(args[1])
+        entry=await finance.add_entry(message.from_user.id,kind,amount,note,
+                                     f"finance:{message.from_user.id}:{message.message_id}")
+    except ValueError as error:
+        await message.answer(escape(str(error)))
+        return
+    await message.answer(f"Запись #{entry} сохранена в денежном журнале: {format_money(amount)}. Баланс не изменён.")
+
+
+@dp.message(Command("admin_finance_void"))
+async def admin_finance_void_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    entry=admin_number(args[1]) if len(args)==3 else None
+    if not entry or args[-1]!="CONFIRM":
+        await message.answer("Формат: /admin_finance_void ID CONFIRM. Это исправление записи, не возврат средств.")
+        return
+    try:
+        changed=await finance.void_entry(message.from_user.id,entry)
+    except ValueError as error:
+        await message.answer(escape(str(error)))
+        return
+    await message.answer("Запись исключена из расчётов, история сохранена." if changed else "Запись уже отменена.")
 
 
 @dp.message(Command("admin_users"))
@@ -1486,6 +1622,22 @@ async def owner_menu_handler(callback: CallbackQuery):
         return
     action = callback.data.split(":",1)[1]
     await callback.answer()
+    if action == "finance":
+        text,kb=await finance_screen()
+        await callback.message.answer(text,reply_markup=kb)
+        return
+    if action.startswith("finance:"):
+        period=action.split(":",1)[1]
+        if period in finance.PERIODS:
+            text,kb=await finance_screen(period)
+            await edit_screen(callback,text,kb)
+        return
+    if action.startswith("ledger:"):
+        page=admin_number(action.split(":",1)[1],1000000)
+        if page:
+            text,kb=await ledger_screen(page)
+            await edit_screen(callback,text,kb)
+        return
     if action == "users":
         users, total = await get_admin_users()
         lines = [section_title("Пользователи"), f"Всего: {total}"]

@@ -704,6 +704,8 @@ async def init_db() -> None:
 
     from services.operations import init_operations
     await init_operations()
+    from services.finance import init_finance
+    await init_finance()
     logger.info("База данных NordKey успешно инициализирована.")
 
 
