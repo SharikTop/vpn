@@ -571,6 +571,8 @@ async def init_db() -> None:
 
         await db.commit()
 
+    from services.operations import init_operations
+    await init_operations()
     logger.info("База данных NordKey успешно инициализирована.")
 
 

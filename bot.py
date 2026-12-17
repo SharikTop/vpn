@@ -46,6 +46,7 @@ from database.db import (
 from services.xui import XUIConfig, XUIClient, XUIError, reality_link
 from services.vpn import VPNService
 from services.notices import notice_worker, referral_notice_worker
+from services import operations as ops
 
 from keyboards.inline import (
     balance_keyboard,
@@ -246,16 +247,18 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
     traffic_used = subscription.get("traffic_used_bytes") or 0
     traffic_limit = subscription.get("period_traffic_limit")
     traffic_title = "Трафик за период"
+    measured = None
     if vpn_service is not None:
         target = vpn_service.client.config.inbounds.get(subscription["tariff_code"])
         remote = next((row for row in await get_vpn_clients(telegram_id)
                        if row["inbound_id"] == target and row["enabled"]), None)
-        traffic_used = remote.get("traffic_used_bytes") if remote else None
+        measured = await ops.snapshot(remote["client_id"]) if remote else None
+        traffic_used = measured["used"] if measured else None
         traffic_limit = subscription.get("traffic_limit_bytes")
         traffic_title = "Трафик VPN-ключа"
     if traffic_used is None:
         traffic_text = "Ожидает синхронизации с VPN-сервером"
-    elif subscription.get("period_id") is None:
+    elif vpn_service is None and subscription.get("period_id") is None:
         traffic_text = "Данные текущего периода недоступны"
     elif traffic_limit is None:
         traffic_text = f"<b>Безлимит</b>\nИспользовано {format_data_size(traffic_used)}"
@@ -267,6 +270,13 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
             f"Доступно {format_data_size(max(0, traffic_limit - traffic_used))}"
         )
 
+    if measured:
+        stamp = datetime.fromisoformat(measured["measured_at"])
+        traffic_text += f"\n<i>Замер: {stamp.strftime('%d.%m %H:%M')} UTC</i>"
+        if (datetime.now(timezone.utc) - stamp).total_seconds() > 600:
+            traffic_text += "\n<i>Данные могут быть устаревшими.</i>"
+        if traffic_limit and traffic_used >= traffic_limit:
+            traffic_text += "\n⚠️ Лимит исчерпан"
     devices = await get_subscription_devices(telegram_id)
     return (
         section_title("Подписка") + "\n\n"
@@ -457,7 +467,8 @@ async def referral_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
         "Приглашай друзей по своей персональной ссылке.\n\n"
         f"<blockquote>Приглашено: <b>{stats['invited']}</b>\n"
         f"Получено бонусов: <b>{stats['rewarded']}</b>\n"
-        f"Бонусных дней: <b>{stats['reward_days']}</b></blockquote>\n\n"
+        f"Бонусных дней: <b>{stats['reward_days']}</b>\n"
+        f"Без начисленного бонуса: <b>{stats['invited'] - stats['rewarded']}</b></blockquote>\n\n"
         "<b>+3 дня</b> после первой реальной покупки каждого нового друга.\n"
         "Пока система оплаты не подключена, приглашения учитываются, но бонусы ещё не начисляются. "
         "START, промокоды и тестовый баланс не дают реферальный бонус.\n\n"
@@ -670,7 +681,22 @@ async def subscription_refresh_handler(callback: CallbackQuery):
     await callback.answer()
     if vpn_service is not None:
         try:
-            await vpn_service.sync_user(callback.from_user.id)
+            uid = callback.from_user.id
+            sub = await get_active_subscription(uid)
+            if sub:
+                target = vpn_service.client.config.inbounds.get(sub["tariff_code"])
+                identity = next((r for r in await get_vpn_clients(uid)
+                    if r["inbound_id"] == target and r["enabled"]
+                    and r["synced_expires_at"] == sub["expires_at"]), None)
+                if identity:
+                    # Обычное обновление экрана не меняет конфигурацию Xray.
+                    measured = await ops.snapshot(identity["client_id"])
+                    if not measured or (datetime.now(timezone.utc) -
+                            datetime.fromisoformat(measured["measured_at"])).total_seconds() >= 30:
+                        used = await vpn_service.client.traffic(identity["email"])
+                        await ops.save_snapshot(identity["client_id"], used)
+                else:
+                    await vpn_service.sync_user(uid)
         except XUIError:
             pass
     text, keyboard = await subscription_screen(callback.from_user.id)
@@ -685,9 +711,14 @@ async def devices_handler(callback: CallbackQuery):
         await callback.answer("Нет активной подписки.", show_alert=True)
         return
     if vpn_service is not None:
+        target = vpn_service.client.config.inbounds.get(subscription["tariff_code"])
+        identity = next((r for r in await get_vpn_clients(uid) if r["inbound_id"] == target and r["enabled"]), None)
+        state = "Настроен" if identity and identity["synced_expires_at"] == subscription["expires_at"] else "Ожидает синхронизации"
         text = (
             section_title("Подключения") + "\n\n"
-            f"До <b>{subscription['device_limit']}</b> одновременных IP-адресов.\n"
+            f"Тариф: <b>{escape(subscription['tariff_code'])}</b>\n"
+            f"Ключ: {state} (по данным бота)\n"
+            f"До <b>{subscription['device_limit']}</b> одновременных IP-адресов.\n\n"
             "Один ключ можно импортировать на свои устройства. "
             "Ограничение IP не является точным подсчётом физических устройств."
         )
@@ -860,7 +891,12 @@ async def balance_history_handler(callback: CallbackQuery):
                 ""
             )
 
-            if transaction_type == "test_credit":
+            if transaction_type == "test_debit":
+                operation_icon = "🧪"
+                operation_name = "Тестовое списание"
+                amount_prefix = "−"
+
+            elif transaction_type == "test_credit":
 
                 operation_icon = "🧪"
                 operation_name = "Тестовое начисление (не платёж)"
@@ -991,8 +1027,22 @@ async def admin_handler(message: Message):
         "/admin_promo CODE ТАРИФ ДНИ ЛИМИТ — создать промокод",
         "/admin_promos — список промокодов",
         "/admin_promo_off CODE — отключить код",
+        "/admin_find ИМЯ — поиск",
+        "/admin_extend ID ДНИ CONFIRM — продлить платный тариф",
+        "/admin_revoke ID CONFIRM — отключить подписку без возврата средств",
+        "/admin_debit ID RUB CONFIRM — тестовое списание",
+        "/admin_broadcast ALL ТЕКСТ — предпросмотр рассылки",
+        "/admin_broadcast_status ID — отчёт",
+        "/admin_backup — локальная резервная копия",
+        "/admin_referrals — сводка приглашений",
     ]
-    await message.answer("\n".join(lines))
+    await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Пользователи", callback_data="owner:users"),
+         InlineKeyboardButton(text="Промокоды", callback_data="owner:promos")],
+        [InlineKeyboardButton(text="Приглашения", callback_data="owner:referrals"),
+         InlineKeyboardButton(text="Резервные копии", callback_data="owner:backup")],
+        [InlineKeyboardButton(text="Рассылки", callback_data="owner:broadcast")],
+    ]))
 
 
 async def require_owner(message: Message) -> bool:
@@ -1189,6 +1239,182 @@ async def redeem_promo_handler(message: Message):
     )
 
 
+
+async def referral_admin_text():
+    async with ops.db.db_connection() as conn:
+        cur = await conn.execute("""
+            SELECT COUNT(*), COUNT(DISTINCT inviter_id), COUNT(awarded_at),
+                   COALESCE(SUM(reward_days),0) FROM referral_invites
+        """)
+        count, owners, rewarded, days = await cur.fetchone()
+    return (section_title("Приглашения") + f"\n\nРегистрации: <b>{count}</b>\nПригласившие: {owners}"
+            f"\nС бонусом: {rewarded}\nБез бонуса: {count-rewarded}\nНачислено дней: {days}")
+
+
+@dp.callback_query(F.data.startswith("owner:"))
+async def owner_menu_handler(callback: CallbackQuery):
+    if not is_owner(callback.from_user.id) or callback.message.chat.type != "private":
+        await callback.answer("Недоступно.", show_alert=True)
+        return
+    action = callback.data.split(":",1)[1]
+    await callback.answer()
+    if action == "users":
+        users, total = await get_admin_users()
+        lines = [section_title("Пользователи"), f"Всего: {total}"]
+        for u in users:
+            lines.append(f"{escape(str(u['first_name'] or 'Без имени')[:80])} · <code>{u['telegram_id']}</code>")
+        lines += ["", "/admin_find ИМЯ", "/admin_users [страница]", "/admin_user ID"]
+        text = "\n".join(lines)
+    elif action == "promos":
+        rows = await list_promos()
+        lines = [section_title("Промокоды"), ""]
+        for r in rows:
+            lines.append(f"<code>{escape(r['code'])}</code> · {r['tariff_code']} · {r['days']} дн. · {r['used']}/{r['max_uses']} · {'вкл.' if r['enabled'] else 'выкл.'}")
+        if not rows:
+            lines.append("Промокодов пока нет.")
+        lines += ["", "/admin_promo CODE STANDARD ДНИ ЛИМИТ", "/admin_promo_off CODE — отключить"]
+        text = "\n".join(lines)
+    elif action == "referrals":
+        text = await referral_admin_text()
+    elif action == "backup":
+        files = sorted((ops.db.DB_PATH.parent / "backups").glob("nordkey-*.sqlite3"), reverse=True)
+        latest = escape(files[0].name) if files else "ещё нет"
+        text = (section_title("Копии") + f"\n\nЛокальных копий: {len(files)}\nПоследняя: {latest}"
+                "\nЕжедневно, до 7 копий на диске бота.\n/admin_backup — создать сейчас.")
+    elif action == "broadcast":
+        text = (section_title("Рассылки") + "\n\n/admin_broadcast ALL ТЕКСТ — предпросмотр"
+                "\nВместо ALL: START, STANDARD, PREMIUM.\nОтправка только после подтверждения.")
+    else:
+        return
+    await callback.message.answer(text)
+
+
+@dp.message(Command("admin_find"))
+async def admin_find_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split(maxsplit=1)
+    if len(args) != 2 or not 1 <= len(args[1].strip()) <= 80 or not args[1].strip().lstrip("@"):
+        await message.answer("Формат: /admin_find ИМЯ или ID")
+        return
+    rows = await ops.search_users(args[1].strip())
+    lines = [section_title("Поиск")]
+    for r in rows:
+        lines.append(f"{escape(str(r['first_name'] or 'Без имени')[:80])} · @{escape(str(r['username'] or '—')[:64])} · <code>{r['telegram_id']}</code>")
+    await message.answer("\n".join(lines + (["/admin_user ID — карточка (до 10 результатов)"] if rows else ["Никого не найдено."])))
+
+
+@dp.message(Command("admin_extend", "admin_revoke"))
+async def admin_access_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    extend = args[0].split("@")[0] == "/admin_extend"
+    valid = len(args) == (4 if extend else 3) and args[-1] == "CONFIRM"
+    uid = admin_number(args[1]) if valid else None
+    days = admin_number(args[2],365) if valid and extend else 0
+    if not uid or days is None:
+        await message.answer("Формат: /admin_extend ID ДНИ CONFIRM или /admin_revoke ID CONFIRM. Отключение без возврата средств.")
+        return
+    try:
+        result = await ops.change_access(message.from_user.id, uid, days,
+            f"access:{message.from_user.id}:{message.message_id}")
+    except ValueError as e:
+        await message.answer(escape(str(e)))
+        return
+    if result is None:
+        await message.answer("Операция уже выполнена.")
+        return
+    await message.answer(("Подписка продлена до " + format_subscription_date(result) if days else "Подписка отключена в базе.") +
+                         "\nСинхронизация VPN будет выполнена фоновой задачей; проверь /admin_sync ID. Баланс не изменён.")
+
+
+@dp.message(Command("admin_debit"))
+async def admin_debit_handler(message: Message):
+    if not await require_owner(message):
+        return
+    if os.getenv("ADMIN_TEST_CREDIT_ENABLED","false").strip().lower() not in {"1","true","yes"}:
+        await message.answer("Тестовые операции отключены.")
+        return
+    args = (message.text or "").split()
+    uid = admin_number(args[1]) if len(args)==4 else None
+    rub = admin_number(args[2],10000) if len(args)==4 else None
+    if not uid or not rub or args[-1]!="CONFIRM":
+        await message.answer("Формат: /admin_debit ID RUB CONFIRM. Только тестовые средства.")
+        return
+    try:
+        changed = await ops.debit_test_balance(message.from_user.id,uid,rub*100,
+                          f"debit:{message.from_user.id}:{message.message_id}")
+    except ValueError as e:
+        await message.answer(escape(str(e)))
+        return
+    await message.answer("Тестовый баланс уменьшен." if changed else "Операция уже выполнена.")
+
+
+@dp.message(Command("admin_broadcast"))
+async def admin_broadcast_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split(maxsplit=2)
+    if len(args) != 3:
+        await message.answer("Формат: /admin_broadcast ALL ТЕКСТ (или START/STANDARD/PREMIUM)")
+        return
+    try:
+        bid, count = await ops.draft_broadcast(message.from_user.id,args[1].upper(),args[2])
+    except ValueError as e:
+        await message.answer(escape(str(e)))
+        return
+    await message.answer(f"Предпросмотр ({args[1].upper()}, получателей: {count}):\n\n{args[2]}\n\n"
+                         f"Для отправки в течение 15 минут: /admin_broadcast_send {bid} CONFIRM",
+                         parse_mode=None)
+
+
+@dp.message(Command("admin_broadcast_send"))
+async def admin_broadcast_send_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    if len(args)!=3 or args[2]!="CONFIRM":
+        await message.answer("Формат: /admin_broadcast_send ID CONFIRM")
+        return
+    changed = await ops.confirm_broadcast(message.from_user.id,args[1])
+    await message.answer(f"Рассылка поставлена в очередь. /admin_broadcast_status {escape(args[1])}" if changed else
+                         "Черновик не найден, просрочен или уже подтверждён.")
+
+
+@dp.message(Command("admin_broadcast_status"))
+async def admin_broadcast_status_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    result = await ops.broadcast_status(message.from_user.id,args[1]) if len(args)==2 else None
+    if not result:
+        await message.answer("Формат: /admin_broadcast_status ID (существующая рассылка)")
+        return
+    state, counts = result
+    await message.answer(f"Рассылка: {state}\nОтправлено: {counts.get('sent',0)}\nВ очереди: {counts.get('pending',0)}"
+                         f"\nНедоступно: {counts.get('failed',0)}\nНе подтверждено: {counts.get('unknown',0)+counts.get('sending',0)}")
+
+
+@dp.message(Command("admin_backup"))
+async def admin_backup_handler(message: Message):
+    if not await require_owner(message):
+        return
+    try:
+        path = await ops.make_backup()
+    except Exception:
+        await message.answer("Ошибка резервного копирования. Проверь диск и логи.")
+        return
+    await message.answer(f"Локальная копия создана: <code>{escape(path.name)}</code>\n"
+                         "Проверка SQLite пройдена. Копии содержат секретные данные; не отправляются в Telegram.")
+
+
+@dp.message(Command("admin_referrals"))
+async def admin_referrals_handler(message: Message):
+    if await require_owner(message):
+        await message.answer(await referral_admin_text())
+
+
 async def check_xui_connection() -> None:
     """Read-only diagnostic mode: no VPN provisioning and no secrets in logs."""
     client = None
@@ -1237,6 +1463,7 @@ async def main():
     global vpn_service
     logger.info("Запуск NordKey...")
     await init_db()
+    extra_tasks = []
     worker = None
     notices_task = None
     referral_task = None
@@ -1257,8 +1484,17 @@ async def main():
             logger.info("Уведомления о подписках NordKey включены.")
         referral_task = asyncio.create_task(referral_notice_worker(bot))
         logger.info("Реферальные уведомления NordKey включены.")
+        extra_tasks.append(asyncio.create_task(ops.backup_worker()))
+        extra_tasks.append(asyncio.create_task(ops.broadcast_worker(bot)))
+        if vpn_service is not None:
+            extra_tasks.append(asyncio.create_task(ops.traffic_worker(vpn_service.client, bot, notices_task is not None)))
         await dp.start_polling(bot)
     finally:
+        for task in extra_tasks:
+            task.cancel()
+        for task in extra_tasks:
+            with suppress(asyncio.CancelledError):
+                await task
         if referral_task is not None:
             referral_task.cancel()
             with suppress(asyncio.CancelledError):

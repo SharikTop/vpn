@@ -6,6 +6,7 @@ import logging
 
 from database import db
 from services.xui import XUIClient, XUIError
+from services.operations import save_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ class VPNService:
             traffic = None
             try:
                 traffic = await self.client.traffic(identity["email"])
+                await save_snapshot(identity["client_id"], traffic)
             except XUIError:
                 logger.warning("3X-UI: счётчик трафика временно недоступен.")
             await db.save_vpn_client_sync(
