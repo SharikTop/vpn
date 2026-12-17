@@ -1,5 +1,6 @@
 
 import logging
+import os
 import json
 import re
 import uuid
@@ -1157,6 +1158,8 @@ async def purchase_tariff(
                 if intent[1] != "pending" or intent[2] <= current_time:
                     raise PurchaseConfirmationError("Подтверждение устарело. Открой тариф заново.")
                 tariff_code = intent[0]
+                if tariff_code in PAID_TARIFF_CODES and os.getenv("NORDKEY_STARS_PUBLIC_ENABLED","false").strip().lower() in {"1","true","yes"}:
+                    raise PurchaseConfirmationError("Открой тариф заново для оплаты через Stars.")
                 # Check changes to price, terms and subscription (renewal/promo/revoke)
                 # under the same transaction, before touching funds or START history.
                 try:

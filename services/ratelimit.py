@@ -39,7 +39,7 @@ class RateLimitMiddleware(BaseMiddleware):
                                      (command and command[0].startswith("/admin"))):
             return await handler(event, data)
         heavy = callback in {"vpn:key", "subscription:refresh"} or callback.startswith(
-            ("tariff:buy:", "server:confirm:"))
+            ("tariff:buy:", "server:confirm:", "stars:accept:"))
         now = self.clock()
         bucket = self.buckets.pop(uid, None)
         if bucket is None:

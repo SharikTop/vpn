@@ -2,7 +2,8 @@
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from keyboards.inline import menu_button
 from services.i18n import tr, language
-from services import visual
+from services import visual, commerce_docs, stars_live
+from html import escape
 
 SUPPORT_URL = "https://t.me/NordKeySupport"
 HAPP_URL = "https://happ.info/"
@@ -32,6 +33,15 @@ def markup(*rows):
     return InlineKeyboardMarkup(inline_keyboard=[*rows,[menu_button()]])
 
 def screen(section):
+    docs=commerce_docs.load() if section in {"documents","rules","privacy"} else None
+    if docs and section=="documents":
+        return heading("Документы","Documents")+tr("\n\nУсловия продажи и политика конфиденциальности NordKey.",
+                "\n\nNordKey terms of sale and privacy policy."),markup(
+                [button("Условия продажи","Terms of sale","menu:rules")],
+                [button("Политика конфиденциальности","Privacy policy","menu:privacy")],[support_button()])
+    if docs and section in {"rules","privacy"}:
+        h=heading("Условия продажи","Terms of sale") if section=="rules" else heading("Политика конфиденциальности","Privacy policy")
+        return h+"\n\n"+escape(docs.terms if section=="rules" else docs.privacy)+"\n\n<i>Версия: "+docs.digest[:12]+"</i>",markup([button("‹ Документы","‹ Documents","menu:documents")],[button("‹ Тарифы","‹ Plans","tariff:list")],[support_button()])
     if section == "help":
         text = heading("Помощь","Help") + tr(
             "\n\n<b>Подключение NordKey</b>\n\nВыбери свою платформу. Для работы нужен активный тариф и приложение с поддержкой VLESS + REALITY.",
@@ -69,8 +79,10 @@ def screen(section):
               visual.icon("support")+" "+tr("Поддержка @NordKeySupport","Support @NordKeySupport")+"\n\n"+
               "<blockquote>"+visual.icon("start")+" "+tr("<b>START — пробный доступ</b>","<b>START — trial access</b>")+
               "\n"+tr("30 дней · 10 ГБ · 1 IP","30 days · 10 GB · 1 IP")+"</blockquote>\n\n"+
-              tr("<i>NordKey · 3.1\nПредрелиз. Онлайн-оплата недоступна.</i>",
-                 "<i>NordKey · 3.1\nPre-release. Online payments unavailable.</i>"))
+              (tr("<i>NordKey · 3.2\nОплата подписок через Telegram Stars.</i>",
+                  "<i>NordKey · 3.2\nSubscription payments via Telegram Stars.</i>") if stars_live.public_configured() else
+               tr("<i>NordKey · 3.2\nПредрелиз. Онлайн-оплата недоступна.</i>",
+                  "<i>NordKey · 3.2\nPre-release. Online payments unavailable.</i>")))
         kb=markup([button("Тарифы","Plans","tariff:list"),button("Помощь","Help","menu:help")],
                   [button("Документы сервиса","Service documents","menu:documents")],[support_button()])
     elif section=="documents":

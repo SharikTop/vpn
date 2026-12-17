@@ -109,7 +109,7 @@ class InfoTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual({b.callback_data for b in buttons(kb) if b.callback_data and b.callback_data.startswith("help:")},
                                          {"help:android","help:ios","help:windows","help:macos","help:faq"})
                     if section=="about":
-                        self.assertIn("3.1",text)
+                        self.assertIn("3.2",text)
                     if section=="language":
                         self.assertEqual({b.callback_data for b in buttons(kb) if b.text.startswith("✓")},{"lang:set:"+lang})
             finally:language.reset(token)

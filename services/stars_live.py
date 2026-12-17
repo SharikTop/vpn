@@ -1,4 +1,4 @@
-"""Production Stars, closed owner pilot only. Default OFF.
+"""Production Stars with separate owner pilot and public-sale gates. Default OFF.
 
 Ledger is the actual NordKey database; demo uses a different explicit connection.
 Settlement of confirmed charges/refunds remains available when new sales are off.
@@ -8,7 +8,7 @@ import os
 import logging
 from datetime import datetime, timezone
 from database import db
-from services import stars, security
+from services import stars, security, commerce_docs
 
 log=logging.getLogger(__name__)
 PREFIX=stars.LIVE_PREFIX
@@ -22,6 +22,10 @@ def flag(name):
 
 def configured():
     return flag("NORDKEY_STARS_LIVE_PILOT")
+
+
+def public_configured():
+    return flag("NORDKEY_STARS_PUBLIC_ENABLED")
 
 
 async def init():
@@ -41,15 +45,11 @@ async def scan_state():
         return await stars._one(c,"SELECT checked_at,complete,issues FROM stars_live_check WHERE id=1")
 
 
-async def pilot_reason(uid,vpn):
-    if not configured():
-        return "Пилот выключен."
+async def base_reason(vpn):
     if not flag("NORDKEY_STARS_LEGAL_CONFIRMED"):
         return "Не подтверждены юридические условия и чеки."
     if flag("ADMIN_TEST_CREDIT_ENABLED"):
         return "Сначала отключи тестовые финансовые операции."
-    if not security.is_owner(uid):
-        return "Пилот только для владельца."
     if flag("XUI_CHECK_ONLY") or not vpn:
         return "VPN не готов к выдаче доступа."
     health=vpn.health.get("primary")
@@ -62,12 +62,54 @@ async def pilot_reason(uid,vpn):
     return None
 
 
-async def create(uid,plan):
-    return await stars.create_order(uid,plan,prefix=PREFIX)
+async def pilot_reason(uid,vpn):
+    if not configured():
+        return "Пилот выключен."
+    if not security.is_owner(uid):
+        return "Пилот только для владельца."
+    return await base_reason(vpn)
 
 
-async def approve(uid,payload,amount,currency,checkout_id):
-    return await stars.approve(uid,payload,amount,currency,checkout_id,prefix=PREFIX)
+async def pilot_refunded():
+    async with db.db_connection() as c:
+        if not await stars._one(c,"SELECT 1 FROM sqlite_master WHERE name='stars_payments'"):
+            return False
+        return bool(await stars._one(c,"""SELECT 1 FROM stars_payments p
+            JOIN stars_orders o ON o.token=p.order_token WHERE p.telegram_id=?
+            AND p.state='refunded' AND p.subscription_id IS NOT NULL AND o.terms_digest IS NULL LIMIT 1""",(security.configured_owner(),)))
+
+
+async def public_reason(vpn):
+    if not public_configured():
+        return "Публичные платежи выключены."
+    if not commerce_docs.load():
+        return "Не опубликованы утверждённые условия продажи и политика конфиденциальности."
+    if not await pilot_refunded():
+        return "Не подтверждён реальный возврат пилотного платежа."
+    return await base_reason(vpn)
+
+
+async def create(uid,plan,documents=None):
+    return await stars.create_order(uid,plan,prefix=PREFIX,documents=documents)
+
+
+async def order_details(uid,payload):
+    token=stars.decode(payload,PREFIX)
+    if not token:
+        return None
+    async with db.db_connection() as c:
+        return await stars._one(c,"SELECT tariff_code,terms_digest FROM stars_orders WHERE token=? AND telegram_id=?",(token,uid))
+
+
+async def approve(uid,payload,amount,currency,checkout_id,terms_digest=None):
+    return await stars.approve(uid,payload,amount,currency,checkout_id,prefix=PREFIX,terms_digest=terms_digest)
+
+
+async def recent_transactions():
+    async with db.db_connection() as c:
+        return await (await c.execute("""SELECT p.id,p.telegram_id,p.amount,p.state,p.created_at,o.tariff_code
+            FROM stars_payments p LEFT JOIN stars_orders o ON o.token=p.order_token
+            ORDER BY p.rowid DESC LIMIT 15""")).fetchall()
 
 
 async def receive(uid,payload,amount,currency,charge,recurring=False,*,allow_grant=True):
@@ -200,7 +242,7 @@ async def reconcile(bot):
 async def worker(bot):
     while True:
         try:
-            if configured() or await has_activity():
+            if configured() or public_configured() or await has_activity():
                 await reconcile(bot)
         except Exception:
             log.warning("Ошибка фоновой сверки Stars.")

@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui, stars, stars_live
+from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui, stars, stars_live, commerce_docs
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -429,6 +429,13 @@ def tariff_traffic(tariff: dict) -> str:
     return tr('Безлимит') if limit is None else format_data_size(limit)
 
 
+def display_plan_price(tariff):
+    code=tariff["code"].upper()
+    if stars_live.public_configured() and code in stars.STARS_PRICES:
+        return f"{stars.STARS_PRICES[code]} ⭐"
+    return format_tariff_price(tariff["price"])
+
+
 def tariffs_keyboard(tariffs: list[dict], used_start: bool = False) -> InlineKeyboardMarkup:
     buttons = []
     for tariff in tariffs:
@@ -436,9 +443,11 @@ def tariffs_keyboard(tariffs: list[dict], used_start: bool = False) -> InlineKey
         if code == "START" and used_start:
             continue
         buttons.append([InlineKeyboardButton(
-            text=f"{TARIFF_ICONS.get(code, '◇')} {tariff['name']} — {format_tariff_price(tariff['price'])}",
+            text=f"{TARIFF_ICONS.get(code, '◇')} {tariff['name']} — {display_plan_price(tariff)}",
             callback_data=f"tariff:select:{code}",
         )])
+    if stars_live.public_configured():
+        buttons.append([info.button("История платежей Stars","Stars payment history","stars:history")])
     buttons.append([info.button("Правила доступа","Access rules","menu:rules")])
     buttons.append([menu_button()])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -450,7 +459,7 @@ def get_tariffs_text(tariffs: list[dict], used_start: bool = False) -> str:
     for tariff in tariffs:
         code = tariff["code"].upper()
         name = escape(tariff["name"])
-        price = format_tariff_price(tariff["price"])
+        price = display_plan_price(tariff)
         access = tr(SERVER_ACCESS_LABELS.get(tariff.get("server_access"), "Серверы NordKey"))
         suffix = ""
         if code == "START":
@@ -479,7 +488,11 @@ def get_tariffs_text(tariffs: list[dict], used_start: bool = False) -> str:
                 '</blockquote>'
             )
         )
-    return section_title(tr('Тарифы')) + "\n\n" + "\n\n".join(cards) + tr("\n\n<i>Онлайн-оплата недоступна. Платные тарифы оформляются только за имеющийся внутренний баланс.</i>", "\n\n<i>Online payments are unavailable. Paid plans only use an existing internal balance.</i>")
+    note = (tr("\n\n<i>Платные тарифы — одноразовая оплата Telegram Stars на 30 дней, без автопродления.</i>",
+               "\n\n<i>Paid plans: one-time Telegram Stars payment for 30 days, without auto-renewal.</i>")
+            if stars_live.public_configured() else
+            tr("\n\n<i>Онлайн-оплата недоступна. Платные тарифы оформляются только за имеющийся внутренний баланс.</i>", "\n\n<i>Online payments are unavailable. Paid plans only use an existing internal balance.</i>"))
+    return section_title(tr('Тарифы')) + "\n\n" + "\n\n".join(cards) + note
 
 
 def tariff_confirm_keyboard(tariff_code: str, token: str) -> InlineKeyboardMarkup:
@@ -502,7 +515,7 @@ def tariff_description(tariff: dict) -> str:
             ' <b>' +
             format(escape(tariff['name']), '') +
             '</b>\n<b>' +
-            format(format_tariff_price(tariff['price']), '') +
+            format(display_plan_price(tariff), '') +
             '</b>  /  ' +
             format(day_label(tariff['duration_days']), '') +
             format(tr('\n\n<blockquote>Одновременные IP  '), '') +
@@ -674,6 +687,9 @@ async def tariff_list_handler(callback: CallbackQuery):
 async def tariff_select_handler(callback: CallbackQuery):
     """Persist an offer with exact terms before displaying its confirmation."""
     tariff_code = callback.data.split(":",2)[2].upper()
+    if stars_live.public_configured() and tariff_code in stars.STARS_PRICES:
+        await public_stars_offer(callback,tariff_code)
+        return
     try:
         intent = await create_purchase_intent(callback.from_user.id,tariff_code)
     except StartAlreadyUsedError as error:
@@ -697,6 +713,84 @@ async def tariff_select_handler(callback: CallbackQuery):
         "\n\n<i>This confirmation is single-use and valid for up to {} minutes. Reopen the plan for another renewal.</i>".format(PURCHASE_CONFIRM_MINUTES))
     await edit_screen(callback,description,tariff_confirm_keyboard(tariff_code,intent["token"]))
     await callback.answer()
+
+
+async def public_panel_ready(uid,code):
+    server=await vpn_service.desired(uid,code)
+    status=vpn_service.health.get(server.id)
+    if not status or not status.ok or status.xray_state in {"stop","error"} or not 0 <= (datetime.now(timezone.utc)-status.checked_at).total_seconds() <= 600 or code not in server.client.config.inbounds:
+        raise ValueError("Нет свежей успешной проверки выбранной панели.")
+
+
+async def public_stars_offer(callback,code):
+    uid=callback.from_user.id
+    try:
+        reason=await stars_live.public_reason(vpn_service)
+        docs=commerce_docs.load()
+        if reason or not docs:
+            await callback.answer(tr("Оплата временно недоступна. Попробуй позже или напиши в поддержку.",
+                                     "Payment is temporarily unavailable. Try later or contact support."),show_alert=True)
+            return
+        async with ops.db.db_connection() as conn:
+            if await ops.db.maintenance_enabled(conn):
+                raise MaintenanceError()
+            quote=await ops.db._purchase_quote(conn,uid,code,ops.db.get_current_time())
+        description=tariff_description(quote["tariff"])
+        if quote["active"] and quote["active"][1]=="START":
+            description+=tr("\n\n⚠️ Оставшиеся дни START не переносятся.",
+                            "\n\n⚠️ Remaining START days will not carry over.")
+        description+=tr("\n\n<b>Оплата Telegram Stars</b>\nОдин платёж на 30 дней, без автопродления. Для получения счёта ознакомься с условиями и политикой.",
+                        "\n\n<b>Telegram Stars payment</b>\nOne payment for 30 days, no auto-renewal. Read the terms and privacy policy before receiving an invoice.")
+        kb=InlineKeyboardMarkup(inline_keyboard=[
+            [info.button("Условия продажи","Terms of sale","menu:rules"),
+             info.button("Конфиденциальность","Privacy","menu:privacy")],
+            [InlineKeyboardButton(text=tr(f"Принимаю условия · {stars.STARS_PRICES[code]} ⭐",
+                                          f"Accept terms · {stars.STARS_PRICES[code]} ⭐"),
+                                  callback_data=f"stars:accept:{code}:{docs.digest[:32]}")],
+            [info.button("‹ К тарифам","‹ Plans","tariff:list")]])
+        await edit_screen(callback,description,kb)
+        await callback.answer()
+    except ValueError as exc:
+        await callback.answer(safe_error(exc,"Check your existing subscription or contact support."),show_alert=True)
+    except Exception:
+        logger.warning("Не удалось открыть покупку Stars.")
+        await callback.answer(tr("Не удалось открыть тариф.","Unable to open the plan."),show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("stars:accept:"))
+async def public_stars_accept(callback: CallbackQuery):
+    if not security.private_actor(callback):
+        return
+    parts=callback.data.split(":")
+    if len(parts)!=4 or parts[2] not in stars.STARS_PRICES:
+        await callback.answer(tr("Счёт устарел.","Invoice expired."),show_alert=True)
+        return
+    uid=callback.from_user.id
+    code=parts[2]
+    try:
+        reason=await stars_live.public_reason(vpn_service)
+        docs=commerce_docs.load()
+        if reason or not docs or docs.digest[:32]!=parts[3]:
+            raise ValueError("Оплата недоступна или условия изменились. Открой тариф заново.")
+        await public_panel_ready(uid,code)
+        payload,price=await stars_live.create(uid,code,documents=docs)
+    except ValueError as exc:
+        await callback.answer(safe_error(exc,"Payment unavailable or terms changed. Reopen the plan."),show_alert=True)
+        return
+    except Exception:
+        await callback.answer(tr("Не удалось создать счёт.","Unable to create the invoice."),show_alert=True)
+        return
+    await callback.answer()
+    try:
+        await bot.send_invoice(chat_id=uid,title=tr(f"NordKey {code} · 30 дней",f"NordKey {code} · 30 days"),
+            description=tr("Одноразовый доступ на 30 дней, без автопродления. Поддержка: @NordKeySupport.",
+                           "One-time access for 30 days, no auto-renewal. Support: @NordKeySupport."),
+            payload=payload,currency="XTR",prices=[LabeledPrice(label=code,amount=price)],
+            provider_token="",start_parameter="nordkey-stars")
+    except Exception:
+        logger.warning("Отправка публичного счёта Stars не подтверждена.")
+        await callback.message.answer(tr("Не удалось подтвердить отправку счёта. Если он появился, не оплачивай повторно. Проверь историю.",
+                                         "Invoice delivery was not confirmed. If it appeared, do not pay twice. Check your payment history."))
 
 
 @dp.callback_query(F.data.startswith("tariff:cancel:") | F.data.startswith("tariff:cancelhome:"))
@@ -966,6 +1060,10 @@ async def balance_refresh_handler(callback: CallbackQuery):
 # ==========================================
 
 def unavailable_top_up_screen():
+    if stars_live.public_configured():
+        return (section_title(tr("Оплата","Payment"))+tr("\n\nПополнять внутренний баланс не нужно. Подписку можно оплатить напрямую через Telegram Stars в разделе тарифов.",
+              "\n\nNo balance top-up is needed. Pay for a subscription directly in Telegram Stars from Plans."),
+              InlineKeyboardMarkup(inline_keyboard=[[info.button("Тарифы","Plans","tariff:list")],[info.button("История Stars","Stars history","stars:history")],[menu_button()]]))
     text = section_title(tr("Пополнение")) + tr(
         "\n\n<b>Онлайн-пополнение пока недоступно.</b>\n\n"
         "Платёжная система не подключена. Деньги и платёжные данные не принимаются.\n"
@@ -1201,6 +1299,7 @@ async def admin_handler(message: Message):
         "/admin_stars — состояние платежей Stars",
         "/admin_stars_live — реальный пилот Stars (только владелец)",
         "/admin_stars_reconcile — сверка операций Telegram",
+        "/admin_stars_orders — реальные платежи",
         "/admin_stars_demo — закрытое демо Stars",
         "/admin_security — безопасность",
         "/admin_audit — журнал действий",
@@ -1417,7 +1516,7 @@ async def preflight_screen():
               "", "<b>До коммерческого запуска</b>",
               "⚠️ Утвердить документы и сведения об операторе",
               "Повторять реальные тесты VPN и проверку внешней копии после изменений.",
-              ("⚠️ Публичные платежи отключены · пилот настроен" if stars_live.configured() else "⚠️ Платёжная система отключена"),
+              ("Публичные платежи настроены · см. /admin_stars_live" if stars_live.public_configured() else ("⚠️ Публичные платежи отключены · пилот настроен" if stars_live.configured() else "⚠️ Платёжная система отключена")),
               "<i>Это техническая сводка, не автоматический допуск к продажам.</i>"]
     kb=InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Серверы",callback_data="owner:servers"),
@@ -1437,7 +1536,7 @@ async def admin_stars_status(message: Message):
     if await require_owner(message):
         await message.answer(section_title("Оплата Stars")+"\n\n"
                              "Режим: закрытая демонстрация и реальный пилот для владельца.\n"
-                             "Публичные онлайн-платежи: отключены.\n"
+                             +("Публичные онлайн-платежи: настроены.\n" if stars_live.public_configured() else "Публичные онлайн-платежи: отключены.\n")+""
                              +("Пилот: включён в конфигурации.\n" if stars_live.configured() else "Рабочие онлайн-платежи: отключены.\n")+
                              "Демо-XTR не связаны с балансами ₽ и текущими VPN-ключами.\n"
                              "Согласованный прайс (30 дней):\n"
@@ -1458,17 +1557,20 @@ async def stars_pilot_screen(uid):
     reason=await stars_live.pilot_reason(uid,vpn_service)
     lines=[section_title("Stars · Реальный пилот"),"",
            "<b>Внимание: настоящие Stars.</b> Не демонстрация.",
-           "Публичные покупки закрыты. Один платёж — 30 дней, без автопродления.",
+           ("Публичные покупки настроены." if stars_live.public_configured() else "Публичные покупки закрыты.")+" Один платёж — 30 дней, без автопродления.",
            f"STANDARD — <b>{stars.STARS_PRICES['STANDARD']} ⭐</b>",
            f"PREMIUM — <b>{stars.STARS_PRICES['PREMIUM']} ⭐</b>","",
            ("⚠️ "+escape(reason)) if reason else "✓ Пилот готов к выставлению счёта."]
+    public=await stars_live.public_reason(vpn_service)
+    lines += ["","Публичный режим: "+(escape(public) if public else "✓ готов."),
+              "Реальный пилотный возврат: "+("✓ подтверждён" if await stars_live.pilot_refunded() else "не подтверждён")]
     totals=await stars_live.totals()
     if totals:
         lines += ["","<b>Реальные операции (XTR, не рубли)</b>"]
         for state,count,amount in totals:
             lines.append(f"{LIVE_STATES.get(state,state)}: {count} · {amount} XTR")
     lines += ["","История: /stars_payments","Сверка: /admin_stars_reconcile",
-              "Возврат: /admin_stars_refund ID CONFIRM"]
+              "Возврат: /admin_stars_refund ID CONFIRM","Все платежи: /admin_stars_orders"]
     buttons=[]
     if not reason:
         buttons += [[InlineKeyboardButton(text=f"Реальный счёт · {code} · {price} ⭐",callback_data=f"owner:sl:plan:{code}")] for code,price in stars.STARS_PRICES.items()]
@@ -1531,8 +1633,17 @@ async def stars_live_callback(callback: CallbackQuery):
 async def stars_pre_checkout(query):
     ok=False
     try:
-        if not await stars_live.pilot_reason(query.from_user.id,vpn_service):
-            ok=await stars_live.approve(query.from_user.id,query.invoice_payload,query.total_amount,query.currency,query.id)
+        uid=query.from_user.id
+        details=await stars_live.order_details(uid,query.invoice_payload)
+        if details:
+            code,digest=details
+            if digest:
+                docs=commerce_docs.load()
+                if docs and docs.digest==digest and not await stars_live.public_reason(vpn_service):
+                    await public_panel_ready(uid,code)
+                    ok=await stars_live.approve(uid,query.invoice_payload,query.total_amount,query.currency,query.id,terms_digest=digest)
+            elif not await stars_live.pilot_reason(uid,vpn_service):
+                ok=await stars_live.approve(uid,query.invoice_payload,query.total_amount,query.currency,query.id)
     except Exception:
         logger.warning("Проверка Stars не пройдена.")
     if ok:
@@ -1576,16 +1687,48 @@ async def stars_refunded_payment(message: Message):
         await message.answer(f"Возврат {p.total_amount} XTR: {LIVE_STATES.get(status,status)}. /paysupport")
 
 
-@dp.message(Command("stars_payments"))
-async def stars_payment_history(message: Message):
-    rows=await stars_live.history(message.from_user.id)
+async def stars_history_text(uid):
+    rows=await stars_live.history(uid)
     lines=[section_title(tr("Платежи Stars","Stars payments")),""]
     for receipt,amount,state,created,end in rows:
         lines += [f"{amount} XTR · {escape(LIVE_STATES.get(state,state))}",
                   f"<code>{receipt}</code> · {escape(created[:10])}",""]
     if not rows:
         lines.append(tr("Реальных платежей нет.","No real payments."))
-    await message.answer("\n".join(lines)+"\n/paysupport")
+    return "\n".join(lines)+"\n/paysupport"
+
+
+@dp.message(Command("stars_payments"))
+async def stars_payment_history(message: Message):
+    await message.answer(await stars_history_text(message.from_user.id))
+
+
+@dp.callback_query(F.data=="stars:history")
+async def stars_history_callback(callback: CallbackQuery):
+    await edit_screen(callback,await stars_history_text(callback.from_user.id),
+                      InlineKeyboardMarkup(inline_keyboard=[[info.button("‹ К тарифам","‹ Plans","tariff:list")],[menu_button()]]))
+    await callback.answer()
+
+
+@dp.message(Command("terms","privacy"))
+async def public_documents_command(message: Message):
+    section="privacy" if (message.text or "").split()[0].split("@")[0]=="/privacy" else "rules"
+    text,kb=info.screen(section)
+    await message.answer(text,reply_markup=kb)
+
+
+@dp.message(Command("admin_stars_orders"))
+async def admin_stars_orders(message: Message):
+    if not await require_owner(message):
+        return
+    rows=await stars_live.recent_transactions()
+    lines=[section_title("Реальные платежи Stars"),""]
+    for receipt,uid,amount,state,created,code in rows:
+        lines += [f"{escape(code or '—')} · {amount} XTR · {escape(LIVE_STATES.get(state,state))}",
+                  f"Пользователь: <code>{uid}</code> · {escape(created[:10])}",f"ID: <code>{receipt}</code>",""]
+    if not rows:
+        lines.append("Реальных платежей нет.")
+    await message.answer("\n".join(lines))
 
 
 @dp.message(Command("admin_stars_reconcile"))

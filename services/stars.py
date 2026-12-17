@@ -1,4 +1,4 @@
-"""XTR payment ledger for the isolated Telegram test bot.
+"""XTR payment ledger for live Stars and isolated test flows.
 
 Used by the standalone Telegram TEST bot or by the owner-only demo with an
 explicit independent SQLite connection. No ruble wallet or real VPN calls.
@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from database import db
 
 # Owner-approved prices, in integer XTR for exactly 30 days.
-# Production checkout remains disabled.
+# Production checkout is separately gated.
 STARS_PRICES = MappingProxyType({"STANDARD": 200, "PREMIUM": 1000})
 PAYLOAD_PREFIX = "nk_stars_test_"
 LIVE_PREFIX = "nk_stars_live_"
@@ -49,6 +49,16 @@ async def init(*, connect=None):
             created_at TEXT NOT NULL
         );
         """)
+        await c.execute("BEGIN IMMEDIATE")
+        await c.execute("""CREATE TABLE IF NOT EXISTS stars_terms_versions (
+            digest TEXT PRIMARY KEY, terms_text TEXT NOT NULL, privacy_text TEXT NOT NULL,
+            created_at TEXT NOT NULL)""")
+        async with c.execute("PRAGMA table_info(stars_orders)") as cur:
+            columns={r[1] for r in await cur.fetchall()}
+        if "terms_digest" not in columns:
+            await c.execute("ALTER TABLE stars_orders ADD COLUMN terms_digest TEXT REFERENCES stars_terms_versions(digest)")
+        if "accepted_at" not in columns:
+            await c.execute("ALTER TABLE stars_orders ADD COLUMN accepted_at TEXT")
         # Cancel obsolete unpaid test/demo offers; historical completed charges
         # and amounts are immutable. A late successful Telegram TEST payment
         # for a cancelled order is recorded as needs_refund, not silently lost.
@@ -72,7 +82,7 @@ def decode(payload, prefix=PAYLOAD_PREFIX):
     return None
 
 
-async def create_order(uid, plan, *, connect=None, prefix=PAYLOAD_PREFIX):
+async def create_order(uid, plan, *, connect=None, prefix=PAYLOAD_PREFIX, documents=None):
     if plan not in STARS_PRICES:
         raise ValueError("Недоступный тестовый тариф.")
     now=db.get_current_time()
@@ -93,20 +103,29 @@ async def create_order(uid, plan, *, connect=None, prefix=PAYLOAD_PREFIX):
         await c.execute("UPDATE stars_orders SET state='cancelled' WHERE telegram_id=? AND state='pending'",(uid,))
         token=uuid.uuid4().hex
         expires=(datetime.fromisoformat(now)+timedelta(minutes=10)).isoformat(timespec="seconds")
-        await c.execute("INSERT INTO stars_orders VALUES (?,?,?,?,?,'pending',?,NULL)",(token,uid,plan,price,encoded,expires))
+        digest=None
+        if documents is not None:
+            from services.commerce_docs import digest_for
+            if prefix!=LIVE_PREFIX or documents.digest!=digest_for(documents.terms,documents.privacy):
+                raise ValueError("Некорректная версия документов.")
+            digest=documents.digest
+            await c.execute("INSERT OR IGNORE INTO stars_terms_versions VALUES(?,?,?,?)",
+                (digest,documents.terms,documents.privacy,now))
+        await c.execute("""INSERT INTO stars_orders(token,telegram_id,tariff_code,amount,quote,state,expires_at,checkout_id,terms_digest,accepted_at)
+            VALUES (?,?,?,?,?,'pending',?,NULL,?,?)""",(token,uid,plan,price,encoded,expires,digest,now if digest else None))
         await c.commit()
     return prefix+token,price
 
 
-async def approve(uid,payload,amount,currency,checkout_id, *, connect=None, prefix=PAYLOAD_PREFIX):
+async def approve(uid,payload,amount,currency,checkout_id, *, connect=None, prefix=PAYLOAD_PREFIX, terms_digest=None):
     token=decode(payload,prefix)
     if not token or currency!="XTR" or type(amount) is not int or amount<=0 or not checkout_id:
         return False
     now=db.get_current_time()
     async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
-        row=await _one(c,"SELECT telegram_id,tariff_code,amount,quote,state,expires_at,checkout_id FROM stars_orders WHERE token=?",(token,))
-        if not row or row[0]!=uid or row[2]!=amount or row[5]<=now or STARS_PRICES.get(row[1])!=amount:
+        row=await _one(c,"SELECT telegram_id,tariff_code,amount,quote,state,expires_at,checkout_id,terms_digest,accepted_at FROM stars_orders WHERE token=?",(token,))
+        if not row or row[0]!=uid or row[2]!=amount or row[5]<=now or STARS_PRICES.get(row[1])!=amount or row[7]!=terms_digest or (terms_digest and not row[8]):
             return False
         if await db.maintenance_enabled(c):
             return False
