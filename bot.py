@@ -1,13 +1,15 @@
 
 import asyncio
 import logging
+import math
 from datetime import datetime, timezone
 from html import escape
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
 from config import BOT_TOKEN
@@ -28,12 +30,13 @@ from database.db import (
     PAID_TARIFF_CODES,
 )
 
-from keyboards.reply import main_reply_keyboard
-
 from keyboards.inline import (
     balance_keyboard,
     deposit_amount_keyboard,
     history_keyboard,
+    main_inline_keyboard,
+    home_keyboard,
+    menu_button,
 )
 
 
@@ -109,288 +112,245 @@ def format_subscription_date(date_string: str) -> str:
 def format_data_size(size_bytes: int) -> str:
     """Преобразует байты в удобный формат."""
 
-    if size_bytes >= 1024 ** 3:
-        return f"{size_bytes / (1024 ** 3):.2f} ГБ"
-
-    if size_bytes >= 1024 ** 2:
-        return f"{size_bytes / (1024 ** 2):.2f} МБ"
-
-    if size_bytes >= 1024:
-        return f"{size_bytes / 1024:.2f} КБ"
-
+    for scale, unit in ((1024 ** 3, "ГБ"), (1024 ** 2, "МБ"), (1024, "КБ")):
+        if size_bytes >= scale:
+            number = f"{size_bytes / scale:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+            return f"{number} {unit}"
     return f"{size_bytes} Б"
 
 
-def subscription_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура управления подпиской."""
+def section_title(section: str) -> str:
+    """Фирменная шапка для текстовых экранов Telegram."""
+    return f"<b>NORDKEY</b>  /  {escape(section)}"
 
+
+def progress_bar(used: int, limit: int, width: int = 12) -> str:
+    """Компактная шкала с фиксированным числом сегментов."""
+    fraction = min(1.0, max(0.0, used / limit)) if limit > 0 else 0.0
+    filled = int(fraction * width)
+    return "▓" * filled + "░" * (width - filled)
+
+
+def days_remaining(expires_at: str) -> int | None:
+    try:
+        remaining = (
+            datetime.fromisoformat(expires_at) - datetime.now(timezone.utc)
+        ).total_seconds()
+        return max(0, math.ceil(remaining / 86400))
+    except (ValueError, TypeError):
+        return None
+
+
+def day_label(days: int | None) -> str:
+    if days is None:
+        return "Неизвестно"
+    if days % 100 not in (11, 12, 13, 14):
+        if days % 10 == 1:
+            return f"{days} день"
+        if days % 10 in (2, 3, 4):
+            return f"{days} дня"
+    return f"{days} дней"
+
+
+async def edit_screen(callback: CallbackQuery, text: str, reply_markup: InlineKeyboardMarkup) -> None:
+    """Повторное открытие того же экрана не вызывает ошибку Telegram."""
+    try:
+        await callback.message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest as error:
+        if "message is not modified" not in str(error).lower():
+            raise
+
+
+async def get_home_text(telegram_id: int) -> str:
+    user = await get_user(telegram_id)
+    if user is None:
+        return section_title("Главное меню") + "\n\nОтправь /start, чтобы создать профиль."
+    name = escape(user["first_name"] or "друг")
+    subscription = await get_active_subscription(telegram_id)
+    if subscription:
+        status = (
+            f"🟢 <b>{escape(subscription['tariff_name'])}</b> · Активна\n"
+            f"Осталось: <b>{day_label(days_remaining(subscription['expires_at']))}</b>\n"
+            f"До {format_subscription_date(subscription['expires_at'])}"
+        )
+    else:
+        status = "⚪ <b>Нет активной подписки</b>\nВыбери тариф, чтобы начать."
+    return (
+        "<b>NORDKEY</b>\n"
+        "<i>Приватность без границ</i>\n\n"
+        f"Привет, <b>{name}</b>!\n\n"
+        f"<blockquote>{status}</blockquote>\n\n"
+        f"Баланс  <b>{format_money(user['balance'])}</b>"
+    )
+
+
+def subscription_keyboard(tariff_code: str | None = None) -> InlineKeyboardMarkup:
+    action = "Улучшить тариф" if tariff_code == "START" else "Продлить подписку"
+    target = f"tariff:select:{tariff_code}" if tariff_code in PAID_TARIFF_CODES else "tariff:list"
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=action, callback_data=target)],
         [
-            InlineKeyboardButton(
-                text="🔄 Обновить",
-                callback_data="subscription:refresh"
-            )
+            InlineKeyboardButton(text="Устройства", callback_data="subscription:devices"),
+            InlineKeyboardButton(text="↻ Обновить", callback_data="subscription:refresh"),
         ],
-        [
-            InlineKeyboardButton(
-                text="🛒 Тарифы",
-                callback_data="tariff:list"
-            )
-        ]
+        [menu_button()],
     ])
 
 
 def subscription_empty_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура, если подписки нет."""
-
     return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="🛒 Выбрать тариф",
-                callback_data="tariff:list"
-            )
-        ]
+        [InlineKeyboardButton(text="Выбрать тариф", callback_data="tariff:list")],
+        [menu_button()],
     ])
 
 
-async def get_subscription_text(telegram_id: int) -> str:
-    """Формирует информацию об активной подписке."""
-
-    subscription = await get_active_subscription(telegram_id)
-
+async def get_subscription_text(telegram_id: int, subscription: dict | None = None) -> str:
+    """Карточка NordKey: срок, лимиты, текущий трафик."""
+    if subscription is None:
+        subscription = await get_active_subscription(telegram_id)
     if subscription is None:
         return (
-            "📦 <b>Моя подписка NordKey</b>\n\n"
-            "🔴 <b>Активной подписки нет.</b>\n\n"
-            "Выбери подходящий тариф, чтобы получить "
-            "доступ к VPN NordKey."
+            section_title("Подписка") + "\n\n"
+            "⚪ <b>Нет активной подписки</b>\n\n"
+            "Выбери тариф, чтобы получить доступ к NordKey."
         )
 
-    # Название тарифа.
     tariff_name = escape(subscription["tariff_name"])
+    started_at = format_subscription_date(subscription["started_at"])
+    expires_at = format_subscription_date(subscription["expires_at"])
+    remaining_text = day_label(days_remaining(subscription["expires_at"]))
 
-    # Даты подписки.
-    started_at = format_subscription_date(
-        subscription["started_at"]
-    )
-
-    expires_at = format_subscription_date(
-        subscription["expires_at"]
-    )
-
-    # Оставшееся время.
-    try:
-        expiration_date = datetime.fromisoformat(
-            subscription["expires_at"]
-        )
-
-        remaining_seconds = (
-            expiration_date - datetime.now(timezone.utc)
-        ).total_seconds()
-
-        remaining_days = max(
-            0,
-            int((remaining_seconds + 86399) // 86400)
-        )
-
-        if remaining_seconds <= 0:
-            remaining_text = "Подписка истекла"
-        elif remaining_days == 1:
-            remaining_text = "Остался 1 день"
-        elif 2 <= remaining_days <= 4:
-            remaining_text = f"Осталось {remaining_days} дня"
-        else:
-            remaining_text = f"Осталось {remaining_days} дней"
-
-    except (ValueError, TypeError):
-        remaining_text = "Неизвестно"
-
-    # Использованный трафик.
     traffic_used = subscription.get("traffic_used_bytes") or 0
     traffic_limit = subscription.get("period_traffic_limit")
-
-    if traffic_limit is None:
-        traffic_text = (
-            f"Использовано: {format_data_size(traffic_used)}\n"
-            "Лимит: Без ограничений"
-        )
+    if subscription.get("period_id") is None:
+        traffic_text = "Данные текущего периода недоступны"
+    elif traffic_limit is None:
+        traffic_text = f"<b>Безлимит</b>\nИспользовано {format_data_size(traffic_used)}"
     else:
-        traffic_remaining = max(
-            0,
-            traffic_limit - traffic_used
-        )
-
-        traffic_percent = min(
-            100,
-            traffic_used / traffic_limit * 100
-        ) if traffic_limit > 0 else 0
-
+        percent = min(100, max(0, traffic_used / traffic_limit * 100)) if traffic_limit > 0 else 0
         traffic_text = (
-            f"Использовано: {format_data_size(traffic_used)}\n"
-            f"Осталось: {format_data_size(traffic_remaining)}\n"
-            f"Лимит: {format_data_size(traffic_limit)}\n"
-            f"Загрузка: {traffic_percent:.1f}%"
+            f"<b>{format_data_size(traffic_used)}</b> / {format_data_size(traffic_limit)}\n"
+            f"<code>{progress_bar(traffic_used, traffic_limit)}</code>  {percent:.0f}%\n"
+            f"Доступно {format_data_size(max(0, traffic_limit - traffic_used))}"
         )
 
-    # Подключённые устройства.
     devices = await get_subscription_devices(telegram_id)
-
-    devices_count = len(devices)
-    device_limit = subscription["device_limit"]
-
     return (
-        "📦 <b>Моя подписка NordKey</b>\n\n"
-
-        "🟢 <b>Статус:</b> Активна\n"
-        f"💎 <b>Тариф:</b> {tariff_name}\n\n"
-
+        section_title("Подписка") + "\n\n"
+        f"🟢 <b>{tariff_name}</b>  ·  Активна\n\n"
         "<blockquote>"
-        "📅 <b>Начало подписки</b>\n"
-        f"{started_at}\n\n"
-        "⏳ <b>Окончание подписки</b>\n"
-        f"{expires_at}\n"
-        f"🕒 {remaining_text}"
+        f"Осталось  <b>{remaining_text}</b>\n"
+        f"Начало  {started_at}\n"
+        f"До  <b>{expires_at}</b>"
         "</blockquote>\n\n"
-
-        "🌐 <b>Использование трафика</b>\n"
-        f"{traffic_text}\n\n"
-
-        "📱 <b>Устройства</b>\n"
-        f"Подключено: {devices_count} из {device_limit}\n\n"
-
-        "<i>Данные обновляются по информации из базы NordKey.</i>"
+        f"<b>Трафик за период</b>\n{traffic_text}\n\n"
+        f"<b>Устройства</b>\n{len(devices)} из {subscription['device_limit']}"
     )
 
-def tariffs_keyboard(tariffs: list[dict]) -> InlineKeyboardMarkup:
-    """Создаёт минималистичную inline-клавиатуру тарифов."""
 
-    tariff_icons = {
-        "START": "🔹",
-        "STANDARD": "⚡️",
-        "PREMIUM": "💎",
-    }
+TARIFF_ICONS = {"START": "◇", "STANDARD": "◆", "PREMIUM": "✦"}
+SERVER_ACCESS_LABELS = {
+    "basic": "Базовые серверы",
+    "extended": "Расширенный выбор серверов",
+    "all": "Все серверы NordKey",
+}
 
+
+def format_tariff_price(price: int) -> str:
+    if price == 0:
+        return "Бесплатно"
+    if price % 100 == 0:
+        return f"{price // 100:,}".replace(",", " ") + " ₽"
+    return format_money(price)
+
+
+def tariff_traffic(tariff: dict) -> str:
+    limit = tariff.get("traffic_limit_bytes")
+    return "Безлимит" if limit is None else format_data_size(limit)
+
+
+def tariffs_keyboard(tariffs: list[dict], used_start: bool = False) -> InlineKeyboardMarkup:
     buttons = []
-
     for tariff in tariffs:
         code = tariff["code"].upper()
-        name = tariff["name"]
-        price = tariff["price"]
-
-        icon = tariff_icons.get(code, "🔹")
-
-        if price == 0:
-            price_text = "Бесплатно"
-        elif price % 100 == 0:
-            rubles = price // 100
-            price_text = f"{rubles:,}".replace(",", " ") + " ₽"
-        else:
-            price_text = format_money(price)
-
-        buttons.append([
-            InlineKeyboardButton(
-                text=f"{icon} {name} — {price_text}",
-                callback_data=f"tariff:select:{code}"
-            )
-        ])
-
+        if code == "START" and used_start:
+            continue
+        buttons.append([InlineKeyboardButton(
+            text=f"{TARIFF_ICONS.get(code, '◇')} {tariff['name']} — {format_tariff_price(tariff['price'])}",
+            callback_data=f"tariff:select:{code}",
+        )])
+    buttons.append([menu_button()])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def get_tariffs_text() -> str:
-    """Формирует красивое описание тарифов NordKey."""
-
-    return (
-        "🛒 <b>Тарифы NordKey</b>\n\n"
-        "Выбери подходящий план на <b>30 дней</b>. "
-        "Подключение занимает 1 минуту:\n\n"
-
-        "<blockquote>"
-        "🔹 <b>START — Бесплатно</b>\n"
-        "• 1 устройство\n"
-        "• 10 ГБ трафика\n"
-        "• Активация только один раз"
-        "</blockquote>\n"
-
-        "<blockquote>"
-        "⚡️ <b>STANDARD — 300 ₽</b>\n"
-        "• До 3 устройств\n"
-        "• Безлимитный трафик"
-        "</blockquote>\n"
-
-        "<blockquote>"
-        "💎 <b>PREMIUM — 1 500 ₽</b>\n"
-        "• До 5 устройств\n"
-        "• Безлимитный трафик + приоритет"
-        "</blockquote>"
-    )
+def get_tariffs_text(tariffs: list[dict], used_start: bool = False) -> str:
+    """Карточки отражают актуальные цены и лимиты из БД."""
+    cards = []
+    for tariff in tariffs:
+        code = tariff["code"].upper()
+        name = escape(tariff["name"])
+        price = format_tariff_price(tariff["price"])
+        access = SERVER_ACCESS_LABELS.get(tariff.get("server_access"), "Серверы NordKey")
+        suffix = ""
+        if code == "START":
+            suffix = "\n<i>Уже активирован</i>" if used_start else "\n<i>Только одна активация</i>"
+        elif code == "STANDARD":
+            suffix = "\n<i>Для ежедневного использования</i>"
+        cards.append(
+            "<blockquote>"
+            f"{TARIFF_ICONS.get(code, '◇')} <b>{name}</b>\n"
+            f"<b>{price}</b>  /  {day_label(tariff['duration_days'])}\n"
+            f"Устройства: {tariff['device_limit']} · {tariff_traffic(tariff)}\n"
+            f"{access}{suffix}"
+            "</blockquote>"
+        )
+    return section_title("Тарифы") + "\n\n" + "\n\n".join(cards)
 
 
 def tariff_confirm_keyboard(tariff_code: str) -> InlineKeyboardMarkup:
-    """Клавиатура подтверждения покупки выбранного тарифа."""
+    action = "Активировать бесплатно" if tariff_code == "START" else "Подтвердить покупку"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Подтвердить покупку", callback_data=f"tariff:buy:{tariff_code}")],
-        [InlineKeyboardButton(text="⬅️ К тарифам", callback_data="tariff:list")],
+        [InlineKeyboardButton(text=action, callback_data=f"tariff:buy:{tariff_code}")],
+        [InlineKeyboardButton(text="‹ К тарифам", callback_data="tariff:list"), menu_button()],
     ])
 
 
 def tariff_description(tariff: dict) -> str:
-    """Формирует описание тарифа из данных базы."""
-    price = "Бесплатно" if tariff["price"] == 0 else format_money(tariff["price"])
-    traffic = tariff.get("traffic_limit_bytes")
-    if traffic:
-        traffic_text = f"{traffic / (1024 ** 3):g} ГБ за период"
-    else:
-        traffic_text = "Без ограничений"
-
-    server_access = {
-        "basic": "Базовые серверы",
-        "extended": "Расширенный выбор серверов",
-        "all": "Все серверы NordKey",
-    }.get(tariff.get("server_access"), "Серверы NordKey")
-
+    code = tariff["code"].upper()
+    access = SERVER_ACCESS_LABELS.get(tariff.get("server_access"), "Серверы NordKey")
+    extra = "\n\n<i>START доступен только один раз.</i>" if code == "START" else ""
     return (
-        f"📦 <b>{escape(tariff['name'])}</b>\n\n"
-        f"💰 Стоимость: <b>{price}</b>\n"
-        f"📅 Срок действия: <b>{tariff['duration_days']} дней</b>\n"
-        f"📱 Устройства: <b>{tariff['device_limit']}</b>\n"
-        f"🌐 Трафик: <b>{traffic_text}</b>\n"
-        f"🗺 Доступ: <b>{server_access}</b>\n\n"
-        "Нажми кнопку ниже, чтобы подтвердить покупку."
+        section_title("Тариф") + "\n\n"
+        f"{TARIFF_ICONS.get(code, '◇')} <b>{escape(tariff['name'])}</b>\n"
+        f"<b>{format_tariff_price(tariff['price'])}</b>  /  {day_label(tariff['duration_days'])}\n\n"
+        "<blockquote>"
+        f"Устройства  {tariff['device_limit']}\n"
+        f"Трафик  {tariff_traffic(tariff)}\n"
+        f"Доступ  {access}"
+        "</blockquote>" + extra
     )
 
 
 async def get_profile_text(telegram_id: int) -> str | None:
-    """Формирует текст персонального профиля."""
-
     user = await get_user(telegram_id)
-
     if user is None:
         return None
-
-    first_name = escape(user["first_name"] or "Не указано")
-
-    if user["username"]:
-        username = f"@{escape(user['username'])}"
-    else:
-        username = "Не указан"
-
-    registration_date = format_registration_date(
-        user["created_at"]
+    name = escape(user["first_name"] or "Не указано")
+    username = f"@{escape(user['username'])}" if user["username"] else "Не указан"
+    subscription = await get_active_subscription(telegram_id)
+    status = (
+        f"🟢 {escape(subscription['tariff_name'])} · Активна"
+        if subscription else "⚪ Нет активной подписки"
     )
-
-    balance = format_money(user["balance"])
-
-    subscription_status = "🔴 Не активна"
-
     return (
-        "👤 <b>Профиль NordKey</b>\n\n"
-        f"🆔 <b>Telegram ID:</b> <code>{telegram_id}</code>\n"
-        f"👋 <b>Имя:</b> {first_name}\n"
-        f"📱 <b>Username:</b> {username}\n"
-        f"💰 <b>Баланс:</b> {balance}\n"
-        f"📅 <b>Регистрация:</b> {registration_date}\n\n"
-        f"📡 <b>Подписка:</b> {subscription_status}"
+        section_title("Профиль") + "\n\n"
+        f"<b>{name}</b>  ·  {username}\n\n"
+        f"Баланс\n<b>{format_money(user['balance'])}</b>\n\n"
+        "<blockquote>"
+        f"Подписка  {status}\n"
+        f"Telegram ID  <code>{telegram_id}</code>\n"
+        f"В NordKey с  {format_registration_date(user['created_at'])}"
+        "</blockquote>"
     )
 
 
@@ -405,70 +365,55 @@ async def start_handler(message: Message):
     username = message.from_user.username
     first_name = message.from_user.first_name
 
-    is_new_user = await register_user(
+    await register_user(
         telegram_id=telegram_id,
         username=username,
         first_name=first_name
     )
-
-    user_name = escape(first_name or "пользователь")
-
-    if is_new_user:
-        registration_text = "🎉 <b>Ты успешно зарегистрирован!</b>\n\n"
-    else:
-        registration_text = "👋 <b>С возвращением в NordKey!</b>\n\n"
-
-    welcome_text = (
-        f"{registration_text}"
-        f"Привет, <b>{user_name}</b>!\n\n"
-        "🔐 <b>Добро пожаловать в NordKey!</b>\n\n"
-        "Твой личный доступ к интернету "
-        "на базе современной технологии <b>VLESS</b>.\n\n"
-        "<blockquote>"
-        "🚀 Высокая скорость.\n"
-        "🛡 Надёжное шифрование.\n"
-        "🌍 Свобода доступа к интернету."
-        "</blockquote>\n\n"
-        "Выбирай нужный раздел в меню ниже.\n\n"
-        "<i>Твоя приватность — наш приоритет.</i>"
-    )
-
     await message.answer(
-        welcome_text,
-        reply_markup=main_reply_keyboard()
+        await get_home_text(telegram_id),
+        reply_markup=main_inline_keyboard()
     )
+
+
+@dp.message(Command("menu"))
+async def menu_handler(message: Message):
+    await message.answer(
+        await get_home_text(message.from_user.id),
+        reply_markup=main_inline_keyboard()
+    )
+
+
+@dp.callback_query(F.data == "menu:home")
+async def home_handler(callback: CallbackQuery):
+    await edit_screen(
+        callback, await get_home_text(callback.from_user.id), main_inline_keyboard()
+    )
+    await callback.answer()
 
 
 # ==========================================
 # КНОПКА: КУПИТЬ VPN
 # ==========================================
 
+async def tariff_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    tariffs = await get_tariffs(active_only=True)
+    if not tariffs:
+        return section_title("Тарифы") + "\n\nНет доступных тарифов.", home_keyboard()
+    used_start = await has_used_start(telegram_id)
+    return get_tariffs_text(tariffs, used_start), tariffs_keyboard(tariffs, used_start)
+
+
 @dp.message(F.text == "🛒 Купить VPN")
 async def buy_vpn_handler(message: Message):
-    """Показывает тарифы, сохранённые в базе данных."""
-    tariffs = await get_tariffs(active_only=True)
-
-    if not tariffs:
-        await message.answer(
-            "❌ Сейчас нет доступных тарифов. Попробуй немного позже.",
-            reply_markup=main_reply_keyboard()
-        )
-        return
-
-    text = get_tariffs_text()
-    await message.answer(text, reply_markup=tariffs_keyboard(tariffs))
+    text, keyboard = await tariff_screen(message.from_user.id)
+    await message.answer(text, reply_markup=keyboard)
 
 
 @dp.callback_query(F.data == "tariff:list")
 async def tariff_list_handler(callback: CallbackQuery):
-    """Повторно показывает список доступных тарифов."""
-    tariffs = await get_tariffs(active_only=True)
-    if not tariffs:
-        await callback.answer("Нет доступных тарифов.", show_alert=True)
-        return
-
-    text = get_tariffs_text()
-    await callback.message.edit_text(text, reply_markup=tariffs_keyboard(tariffs))
+    text, keyboard = await tariff_screen(callback.from_user.id)
+    await edit_screen(callback, text, keyboard)
     await callback.answer()
 
 
@@ -509,10 +454,7 @@ async def tariff_select_handler(callback: CallbackQuery):
             "Платный тариф начнёт действовать сразу после покупки."
         )
 
-    await callback.message.edit_text(
-        description,
-        reply_markup=tariff_confirm_keyboard(tariff_code)
-    )
+    await edit_screen(callback, description, tariff_confirm_keyboard(tariff_code))
     await callback.answer()
 
 
@@ -539,35 +481,41 @@ async def tariff_purchase_handler(callback: CallbackQuery):
             )
         else:
             message_text = f"⚠️ <b>Не удалось оформить подписку</b>\n\n{escape(error_text)}"
-        await callback.message.edit_text(
+        await edit_screen(
+            callback,
             message_text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="⬅️ К тарифам", callback_data="tariff:list")
-            ]])
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="‹ К тарифам", callback_data="tariff:list")],
+                [menu_button()],
+            ])
         )
         await callback.answer("Покупка не выполнена.", show_alert=True)
         return
     except Exception:
         logger.exception("Ошибка при покупке тарифа %s пользователем %s", tariff_code, callback.from_user.id)
-        await callback.message.edit_text(
+        await edit_screen(
+            callback,
             "❌ Произошла техническая ошибка. Средства не должны быть списаны. Попробуй ещё раз позже.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="⬅️ К тарифам", callback_data="tariff:list")
-            ]])
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="‹ К тарифам", callback_data="tariff:list")],
+                [menu_button()],
+            ])
         )
         await callback.answer("Техническая ошибка.", show_alert=True)
         return
 
     expires_text = format_subscription_date(purchase["expires_at"])
     tariff_name = escape(purchase["tariff_name"])
-    await callback.message.edit_text(
-        "🎉 <b>Подписка успешно оформлена!</b>\n\n"
-        f"📦 Тариф: <b>{tariff_name}</b>\n"
-        f"📅 Действует до: <b>{escape(expires_text)}</b>\n\n"
-        "Спасибо, что выбираешь NordKey!",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="🛒 К тарифам", callback_data="tariff:list")
-        ]])
+    await edit_screen(
+        callback,
+        section_title("Подписка") + "\n\n"
+        "✓ <b>Подписка оформлена</b>\n\n"
+        f"<blockquote><b>{tariff_name}</b>\n"
+        f"Действует до  <b>{escape(expires_text)}</b></blockquote>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Моя подписка", callback_data="subscription:refresh")],
+            [menu_button()],
+        ])
     )
     await callback.answer("Подписка оформлена!")
 
@@ -575,56 +523,58 @@ async def tariff_purchase_handler(callback: CallbackQuery):
 # КНОПКА: МОЯ ПОДПИСКА
 # ==========================================
 
+async def subscription_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    subscription = await get_active_subscription(telegram_id)
+    text = await get_subscription_text(telegram_id, subscription)
+    keyboard = (
+        subscription_keyboard(subscription["tariff_code"])
+        if subscription else subscription_empty_keyboard()
+    )
+    return text, keyboard
+
+
 @dp.message(F.text == "📦 Моя подписка")
 async def my_subscription_handler(message: Message):
-    """Показывает информацию об активной подписке."""
-
-    text = await get_subscription_text(
-        message.from_user.id
-    )
-
-    subscription = await get_active_subscription(
-        message.from_user.id
-    )
-
-    keyboard = (
-        subscription_keyboard()
-        if subscription
-        else subscription_empty_keyboard()
-    )
-
-    await message.answer(
-        text,
-        reply_markup=keyboard
-    )
+    text, keyboard = await subscription_screen(message.from_user.id)
+    await message.answer(text, reply_markup=keyboard)
 
 
 @dp.callback_query(F.data == "subscription:refresh")
 async def subscription_refresh_handler(callback: CallbackQuery):
-    """Обновляет информацию о подписке."""
+    text, keyboard = await subscription_screen(callback.from_user.id)
+    await edit_screen(callback, text, keyboard)
+    await callback.answer()
 
-    text = await get_subscription_text(
-        callback.from_user.id
-    )
 
-    subscription = await get_active_subscription(
-        callback.from_user.id
-    )
+@dp.callback_query(F.data == "subscription:devices")
+async def devices_handler(callback: CallbackQuery):
+    uid = callback.from_user.id
+    subscription = await get_active_subscription(uid)
+    if subscription is None:
+        await callback.answer("Нет активной подписки.", show_alert=True)
+        return
+    devices = await get_subscription_devices(uid)
+    lines = [
+        section_title("Устройства"), "",
+        f"<b>{len(devices)} из {subscription['device_limit']}</b> подключено",
+        f"<code>{progress_bar(len(devices), subscription['device_limit'])}</code>",
+        "",
+    ]
+    if devices:
+        for index, device in enumerate(devices[:20], 1):
+            label = escape(str(device.get("label") or f"Устройство {index}")[:80])
+            lines.append(f"● {label}")
+        if len(devices) > 20:
+            lines.append(f"… и ещё {len(devices) - 20}")
+    else:
+        lines.append("Пока нет подключённых устройств.")
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="‹ К подписке", callback_data="subscription:refresh")],
+        [menu_button()],
+    ])
+    await edit_screen(callback, "\n".join(lines), keyboard)
+    await callback.answer()
 
-    keyboard = (
-        subscription_keyboard()
-        if subscription
-        else subscription_empty_keyboard()
-    )
-
-    # Не редактируем сообщение, если данные не изменились.
-    if callback.message.text != text:
-        await callback.message.edit_text(
-            text,
-            reply_markup=keyboard
-        )
-
-    await callback.answer("Информация обновлена!")
 
 # ==========================================
 # КНОПКА: ПРОФИЛЬ
@@ -669,12 +619,13 @@ async def balance_refresh_handler(callback: CallbackQuery):
         )
         return
 
-    await callback.message.edit_text(
+    await edit_screen(
+        callback,
         profile_text,
         reply_markup=balance_keyboard()
     )
 
-    await callback.answer("Баланс обновлён!")
+    await callback.answer("Обновлено" if callback.data == "balance:refresh" else None)
 
 
 # ==========================================
@@ -685,13 +636,14 @@ async def balance_refresh_handler(callback: CallbackQuery):
 async def balance_top_up_handler(callback: CallbackQuery):
 
     text = (
-        "💳 <b>Пополнение баланса NordKey</b>\n\n"
+        section_title("Пополнение") + "\n\n"
         "Выбери сумму, на которую хочешь пополнить счёт.\n\n"
         "💡 После подключения платёжной системы "
         "здесь появится возможность безопасной оплаты."
     )
 
-    await callback.message.edit_text(
+    await edit_screen(
+        callback,
         text,
         reply_markup=deposit_amount_keyboard()
     )
@@ -729,14 +681,15 @@ async def deposit_amount_handler(callback: CallbackQuery):
         return
 
     text = (
-        "💳 <b>Выбранная сумма</b>\n\n"
+        section_title("Пополнение") + "\n\n"
         f"Сумма пополнения: <b>{amount_rubles} ₽</b>\n\n"
         "⏳ <i>Платёжная система пока подключается.</i>\n\n"
         "Сейчас оплатить и зачислить средства ещё нельзя. "
         "Мы сообщим, когда оплата станет доступна."
     )
 
-    await callback.message.edit_text(
+    await edit_screen(
+        callback,
         text,
         reply_markup=deposit_amount_keyboard()
     )
@@ -760,14 +713,14 @@ async def balance_history_handler(callback: CallbackQuery):
 
     if not transactions:
         text = (
-            "📜 <b>История операций</b>\n\n"
+            section_title("История") + "\n\n"
             "Пока у тебя нет финансовых операций.\n\n"
             "<i>Здесь будут отображаться пополнения "
             "и списания за VPN.</i>"
         )
 
     else:
-        text = "📜 <b>История операций NordKey</b>\n\n"
+        text = section_title("История") + "\n\n"
 
         for transaction in transactions:
 
@@ -776,7 +729,7 @@ async def balance_history_handler(callback: CallbackQuery):
             )
 
             description = escape(
-                transaction.get("description") or "Операция"
+                (transaction.get("description") or "Операция")[:200]
             )
 
             transaction_type = transaction.get(
@@ -804,13 +757,13 @@ async def balance_history_handler(callback: CallbackQuery):
             )
 
             text += (
-                f"{operation_icon} <b>{operation_name}</b>\n"
-                f"💵 Сумма: {amount_prefix}{amount}\n"
-                f"📝 {description}\n"
-                f"📅 {created_at}\n\n"
+                f"{operation_icon} <b>{amount_prefix}{amount}</b>  ·  {operation_name}\n"
+                f"{description}\n"
+                f"{created_at}\n\n"
             )
 
-    await callback.message.edit_text(
+    await edit_screen(
+        callback,
         text,
         reply_markup=history_keyboard()
     )
@@ -819,96 +772,50 @@ async def balance_history_handler(callback: CallbackQuery):
 
 
 # ==========================================
-# КНОПКА: ПОМОЩЬ
+# ИНФОРМАЦИОННЫЕ ЭКРАНЫ
 # ==========================================
 
+INFO_TEXTS = {
+    "help": section_title("Помощь") + "\n\n"
+        "Инструкции по подключению VLESS для iOS, Android, Windows и macOS "
+        "появятся после подключения выдачи ключей.",
+    "support": section_title("Поддержка") + "\n\n"
+        "Связь с оператором в разработке.",
+    "language": section_title("Язык") + "\n\n"
+        "<b>Русский</b> · текущий язык\n\n"
+        "Другие языки пока недоступны.",
+    "about": section_title("О сервисе") + "\n\n"
+        "NordKey — VPN-сервис на базе VLESS.\n"
+        "<i>Приватность без границ.</i>",
+}
+
+
+@dp.callback_query(F.data.in_({"menu:help", "menu:support", "menu:language", "menu:about"}))
+async def info_handler(callback: CallbackQuery):
+    section = callback.data.split(":", 1)[1]
+    await edit_screen(callback, INFO_TEXTS[section], home_keyboard())
+    await callback.answer()
+
+
+# Старые reply-кнопки остаются рабочими после обновления.
 @dp.message(F.text == "❓ Помощь")
 async def help_handler(message: Message):
+    await message.answer(INFO_TEXTS["help"], reply_markup=home_keyboard())
 
-    text = (
-        "❓ <b>Центр помощи NordKey</b>\n\n"
-        "Здесь мы соберём полезные инструкции "
-        "и ответы на частые вопросы.\n\n"
-        "📖 Как пользоваться VPN?\n"
-        "📱 Как установить приложение?\n"
-        "🔑 Как добавить VLESS-ключ?\n"
-        "💡 Что делать, если VPN не подключается?\n\n"
-        "<i>Подробные инструкции скоро появятся.</i>"
-    )
-
-    await message.answer(
-        text,
-        reply_markup=main_reply_keyboard()
-    )
-
-
-# ==========================================
-# КНОПКА: ПОДДЕРЖКА
-# ==========================================
 
 @dp.message(F.text == "🎧 Поддержка")
 async def support_handler(message: Message):
+    await message.answer(INFO_TEXTS["support"], reply_markup=home_keyboard())
 
-    text = (
-        "🎧 <b>Поддержка NordKey</b>\n\n"
-        "Возникли проблемы или есть вопросы?\n\n"
-        "Мы поможем разобраться с подключением, "
-        "оплатой и использованием VPN.\n\n"
-        "💬 <i>Скоро здесь появится возможность "
-        "написать оператору прямо через бота.</i>"
-    )
-
-    await message.answer(
-        text,
-        reply_markup=main_reply_keyboard()
-    )
-
-
-# ==========================================
-# КНОПКА: СМЕНИТЬ ЯЗЫК
-# ==========================================
 
 @dp.message(F.text == "🌐 Сменить язык")
 async def language_handler(message: Message):
+    await message.answer(INFO_TEXTS["language"], reply_markup=home_keyboard())
 
-    text = (
-        "🌐 <b>Язык интерфейса NordKey</b>\n\n"
-        "В будущем здесь можно будет выбрать язык:\n\n"
-        "🇷🇺 Русский\n"
-        "🇬🇧 English\n"
-        "🇺🇦 Українська\n\n"
-        "<i>Выбор языка пока находится в разработке.</i>"
-    )
-
-    await message.answer(
-        text,
-        reply_markup=main_reply_keyboard()
-    )
-
-
-# ==========================================
-# КНОПКА: О НАС
-# ==========================================
 
 @dp.message(F.text == "ℹ️ О нас")
 async def about_handler(message: Message):
-
-    text = (
-        "ℹ️ <b>О проекте NordKey</b>\n\n"
-        "NordKey — сервис VPN-доступа "
-        "на базе современной технологии VLESS.\n\n"
-        "<blockquote>"
-        "🔐 Безопасное соединение.\n"
-        "🚀 Стабильная работа.\n"
-        "🌍 Удобное подключение."
-        "</blockquote>\n\n"
-        "<i>NordKey — свобода начинается с подключения.</i>"
-    )
-
-    await message.answer(
-        text,
-        reply_markup=main_reply_keyboard()
-    )
+    await message.answer(INFO_TEXTS["about"], reply_markup=home_keyboard())
 
 
 # ==========================================
