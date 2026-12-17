@@ -38,6 +38,35 @@ class StartAlreadyUsedError(ValueError):
         super().__init__("Бесплатный тариф START можно активировать только один раз.")
 
 
+MAINTENANCE_MESSAGE = "Идут технические работы. Новые покупки, продления и промокоды временно недоступны."
+
+
+class MaintenanceError(ValueError):
+    def __init__(self):
+        super().__init__(MAINTENANCE_MESSAGE)
+
+
+async def maintenance_enabled(conn=None) -> bool:
+    if conn is None:
+        async with db_connection() as connection:
+            return await maintenance_enabled(connection)
+    cur = await conn.execute("SELECT enabled FROM service_maintenance WHERE id=1")
+    return bool((await cur.fetchone())[0])
+
+
+async def set_maintenance(owner_id: int, enabled: bool) -> bool:
+    async with db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        changed = await maintenance_enabled(conn) != enabled
+        if changed:
+            await conn.execute("UPDATE service_maintenance SET enabled=?, changed_at=?, owner_id=? WHERE id=1",
+                               (int(enabled), get_current_time(), owner_id))
+            if enabled:
+                await conn.execute("UPDATE purchase_intents SET state='cancelled' WHERE state='pending'")
+        await conn.commit()
+        return changed
+
+
 class PurchaseConfirmationError(ValueError):
     """Missing, expired, cancelled or stale confirmation. No charge."""
 
@@ -357,6 +386,30 @@ async def init_db() -> None:
             ON purchase_intents(state, expires_at)
         """)
 
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS service_maintenance (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                changed_at TEXT, owner_id INTEGER
+            )
+        """)
+        await db.execute("INSERT OR IGNORE INTO service_maintenance(id,enabled) VALUES(1,0)")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_state (
+                server_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL CHECK(status IN ('unknown','up','down')),
+                good INTEGER NOT NULL, bad INTEGER NOT NULL,
+                checked_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_id TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('up','down')),
+                created_at TEXT NOT NULL, delivered_at TEXT
+            )
+        """)
         # Пожизненная история активации START по telegram_id.
         # Без внешнего ключа: удаление профиля не должно возвращать пробный тариф.
         await db.execute("""
@@ -942,6 +995,8 @@ async def create_purchase_intent(telegram_id: int, tariff_code: str) -> dict:
     tariff_code = tariff_code.upper()
     async with db_connection() as conn:
         await conn.execute("BEGIN IMMEDIATE")
+        if await maintenance_enabled(conn):
+            raise MaintenanceError()
         now = get_current_time()
         quote = await _purchase_quote(conn, telegram_id, tariff_code, now)
         encoded = _encode_quote(quote)
@@ -1039,6 +1094,8 @@ async def purchase_tariff(
                     raise PurchaseConfirmationError("Подтверждение устарело. Открой тариф заново.")
                 if intent[1] == "completed":
                     raise PurchaseAlreadyConfirmedError("Эта покупка уже подтверждена. Повторного списания нет.")
+                if await maintenance_enabled(db):
+                    raise MaintenanceError()
                 if intent[1] != "pending" or intent[2] <= current_time:
                     raise PurchaseConfirmationError("Подтверждение устарело. Открой тариф заново.")
                 tariff_code = intent[0]
@@ -1053,6 +1110,8 @@ async def purchase_tariff(
                 if _encode_quote(current_quote) != intent[3]:
                     raise PurchaseConfirmationError("Условия покупки изменились. Открой тариф заново.")
 
+            if await maintenance_enabled(db):
+                raise MaintenanceError()
             # Проверяем наличие пользователя.
             cursor = await db.execute("""
                 SELECT balance
@@ -2033,6 +2092,8 @@ async def get_admin_stats() -> dict:
         active = dict(await cursor.fetchall())
         return {
             "users": await scalar("SELECT COUNT(*) FROM users"),
+            "new_24h": await scalar("SELECT COUNT(*) FROM users WHERE created_at>=?", (get_datetime_after_days(-1,now),)),
+            "new_7d": await scalar("SELECT COUNT(*) FROM users WHERE created_at>=?", (get_datetime_after_days(-7,now),)),
             "active": active,
             "expired": await scalar("SELECT COUNT(*) FROM subscriptions WHERE status = 'expired' OR (status = 'active' AND expires_at <= ?)", (now,)),
             "vpn_enabled": await scalar("SELECT COUNT(*) FROM vpn_clients WHERE enabled = 1"),
@@ -2183,6 +2244,8 @@ async def redeem_promo(telegram_id: int, code: str) -> dict:
         conn.row_factory = aiosqlite.Row
         await conn.execute("BEGIN IMMEDIATE")
         try:
+            if await maintenance_enabled(conn):
+                raise MaintenanceError()
             cur = await conn.execute("SELECT 1 FROM users WHERE telegram_id=?", (telegram_id,))
             if await cur.fetchone() is None:
                 raise ValueError("Сначала отправь /start.")

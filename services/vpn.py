@@ -175,9 +175,14 @@ class VPNService:
             await registry.set_enabled(id_, enabled, owner)
 
     async def health_worker(self) -> None:
+        from services.monitoring import record_probe
         while True:
             for id_, server in self.servers.items():
-                self.health[id_] = await registry.probe(server)
+                try:
+                    self.health[id_] = await registry.probe(server)
+                    await record_probe(id_, self.health[id_])
+                except Exception:
+                    logger.warning("Ошибка фоновой проверки панели; повторим.")
             await asyncio.sleep(120)
 
     async def worker(self) -> None:

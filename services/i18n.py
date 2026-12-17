@@ -32,6 +32,7 @@ class UserLanguageMiddleware(BaseMiddleware):
             language.reset(token)
 
 EN = {
+    db.MAINTENANCE_MESSAGE: "Maintenance is in progress. Purchases, renewals and promo codes are temporarily unavailable.",
     'Подтверждение устарело. Открой тариф заново.': 'Confirmation expired. Reopen the plan.',
     'Условия покупки изменились. Открой тариф заново.': 'Purchase terms changed. Reopen the plan.',
     'Эта покупка уже подтверждена. Повторного списания нет.': 'This purchase was already confirmed. No additional charge.',

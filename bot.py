@@ -19,6 +19,7 @@ from config import BOT_TOKEN
 
 from database.db import (
     init_db,
+    maintenance_enabled, set_maintenance, MaintenanceError, MAINTENANCE_MESSAGE,
     register_user,
     get_user,
     get_balance,
@@ -52,7 +53,8 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info
+from services import info, monitoring
+from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
 from keyboards.inline import (
@@ -93,6 +95,9 @@ dp = Dispatcher()
 # Ключ VPN и данные профиля допустимо показывать только в личном чате.
 dp.message.filter(F.chat.type == "private")
 dp.callback_query.filter(F.message.chat.type == "private")
+rate_limit = RateLimitMiddleware(lambda uid: is_owner(uid))
+dp.message.outer_middleware(rate_limit)
+dp.callback_query.outer_middleware(rate_limit)
 dp.message.middleware(UserLanguageMiddleware())
 dp.callback_query.middleware(UserLanguageMiddleware())
 vpn_service: VPNService | None = None
@@ -228,6 +233,7 @@ async def get_home_text(telegram_id: int) -> str:
         )
     else:
         status = tr('⚪ <b>Нет активной подписки</b>\nВыбери тариф, чтобы начать.')
+    banner = await maintenance_banner()
     return (
         (
             format(tr('<b>NORDKEY</b>\n<i>Приватность без границ</i>\n\nПривет, <b>'), '') +
@@ -237,8 +243,15 @@ async def get_home_text(telegram_id: int) -> str:
             format(tr('</blockquote>\n\nБаланс  <b>'), '') +
             format(format_money(user['balance']), '') +
             '</b>'
-        )
+        ) + banner
     )
+
+
+async def maintenance_banner():
+    if not await maintenance_enabled():
+        return ""
+    return tr("\n\n⚠️ <b>Технические работы</b>\nПокупки, продления и промокоды временно недоступны. Действующие ключи не отключаются.",
+              "\n\n⚠️ <b>Maintenance</b>\nPurchases, renewals and promo codes are temporarily unavailable. Existing keys are not disabled.")
 
 
 def subscription_keyboard(tariff_code: str | None = None) -> InlineKeyboardMarkup:
@@ -605,7 +618,7 @@ async def tariff_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
     if not tariffs:
         return section_title(tr('Тарифы')) + tr('\n\nНет доступных тарифов.'), home_keyboard()
     used_start = await has_used_start(telegram_id)
-    return get_tariffs_text(tariffs, used_start), tariffs_keyboard(tariffs, used_start)
+    return get_tariffs_text(tariffs, used_start) + await maintenance_banner(), tariffs_keyboard(tariffs, used_start)
 
 
 @dp.callback_query(F.data == "tariff:list")
@@ -666,6 +679,9 @@ async def tariff_purchase_handler(callback: CallbackQuery):
         # concurrent duplicate click arrives after the original commit.
         await callback.answer(tr("Эта покупка уже подтверждена. Повторного списания нет.",
                                  "This purchase was already confirmed. No additional charge."),show_alert=True)
+        return
+    except MaintenanceError as error:
+        await callback.answer(safe_error(error, "Maintenance is in progress."), show_alert=True)
         return
     except PurchaseConfirmationError as error:
         await callback.answer(safe_error(error,"Confirmation expired or terms changed. Reopen the plan."),
@@ -1169,6 +1185,8 @@ async def admin_handler(message: Message):
         "/admin_broadcast_status ID — отчёт",
         "/admin_backup — локальная резервная копия",
         "/admin_referrals — сводка приглашений",
+        "/admin_status — состояние сервиса",
+        "/admin_maintenance ON/OFF CONFIRM — режим техработ",
         "/admin_servers — серверы и состояние",
         "/admin_server ID ON/OFF CONFIRM — включить/отключить дополнительный сервер",
     ]
@@ -1179,6 +1197,8 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="Резервные копии", callback_data="owner:backup")],
         [InlineKeyboardButton(text="Рассылки", callback_data="owner:broadcast"),
          InlineKeyboardButton(text="Серверы", callback_data="owner:servers")],
+        [InlineKeyboardButton(text="Состояние", callback_data="owner:status"),
+         InlineKeyboardButton(text="Техработы", callback_data="owner:maintenance")],
     ]))
 
 
@@ -1189,6 +1209,69 @@ async def require_owner(message: Message) -> bool:
         await message.answer("Команда недоступна.")
         return False
     return True
+
+
+async def maintenance_text():
+    state = "ВКЛЮЧЕНЫ" if await maintenance_enabled() else "ВЫКЛЮЧЕНЫ"
+    return (section_title("Техработы") + f"\n\nТехработы: <b>{state}</b>"
+            "\nПокупки, START, продления и промокоды приостановлены при включении."
+            "\nСтарые подтверждения отменяются. VPN, ключи, фоновые синхронизации и обычное истечение подписок продолжают работать."
+            "\n\n/admin_maintenance ON CONFIRM — включить"
+            "\n/admin_maintenance OFF CONFIRM — выключить")
+
+
+@dp.message(Command("admin_maintenance"))
+async def admin_maintenance_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    if len(args) == 1:
+        await message.answer(await maintenance_text())
+        return
+    if len(args) != 3 or args[1].upper() not in {"ON", "OFF"} or args[2] != "CONFIRM":
+        await message.answer("Используй /admin_maintenance ON CONFIRM или /admin_maintenance OFF CONFIRM.")
+        return
+    changed = await set_maintenance(message.from_user.id, args[1].upper() == "ON")
+    await message.answer(("Режим изменён.\n" if changed else "Режим уже установлен.\n") + await maintenance_text())
+
+
+async def admin_status_text():
+    stats = await get_admin_stats()
+    states, pending = await monitoring.snapshot()
+    lines = [section_title("Состояние"), "",
+             "Техработы: " + ("включены" if await maintenance_enabled() else "выключены"),
+             f"Пользователи: {stats['users']} · новых за 24ч: {stats['new_24h']} · за 7д: {stats['new_7d']}",
+             f"Активные подписки: {sum(stats['active'].values())}",
+             f"Антиспам: отклонено запросов с запуска — {rate_limit.blocked}",
+             "VPN-интеграция: " + ("включена" if vpn_service else "отключена / диагностика"),
+             f"Уведомления в очереди: {pending}", ""]
+    if vpn_service:
+        lines.append(f"Ожидают синхронизации: {len(await vpn_service.pending_users())}")
+        enabled, counts = await registry.enabled_servers(), await registry.counts()
+        for sid in vpn_service.servers:
+            if sid not in enabled and not counts.get(sid,0):
+                lines.append(f"⚪ {sid} — отключён")
+                continue
+            row = states.get(sid)
+            if not row:
+                lines.append(f"⚪ {sid} — ожидает замера")
+                continue
+            state, good, bad, checked = row
+            fresh = (datetime.now(timezone.utc)-datetime.fromisoformat(checked)).total_seconds() <= 600
+            label = {"up":"🟢 доступна", "down":"🔴 сбой", "unknown":"⚪ уточняется"}[state]
+            if not fresh:
+                label = "⚪ замер устарел"
+            elif good == 1 or bad == 1:
+                label += " (повторная проверка)"
+            lines.append(f"{sid} — {label} · {escape(checked)}")
+    lines += ["", "Мониторинг проверяет API панели и доступный статус Xray, не сам VPN-туннель."]
+    return "\n".join(lines)
+
+
+@dp.message(Command("admin_status"))
+async def admin_status_handler(message: Message):
+    if await require_owner(message):
+        await message.answer(await admin_status_text())
 
 
 def admin_number(value: str, maximum: int = 2**63 - 1) -> int | None:
@@ -1426,6 +1509,10 @@ async def owner_menu_handler(callback: CallbackQuery):
         latest = escape(files[0].name) if files else "ещё нет"
         text = (section_title("Копии") + f"\n\nЛокальных копий: {len(files)}\nПоследняя: {latest}"
                 "\nЕжедневно, до 7 копий на диске бота.\n/admin_backup — создать сейчас.")
+    elif action == "status":
+        text = await admin_status_text()
+    elif action == "maintenance":
+        text = await maintenance_text()
     elif action == "servers":
         text = await admin_servers_text()
     elif action == "broadcast":
@@ -1776,6 +1863,9 @@ async def main():
                 await vpn_service.initialize()
                 worker = asyncio.create_task(vpn_service.worker())
                 extra_tasks.append(asyncio.create_task(vpn_service.health_worker()))
+                raw_owner = os.getenv("ADMIN_TELEGRAM_ID", "").strip()
+                owner_id = int(raw_owner) if raw_owner.isascii() and raw_owner.isdecimal() and len(raw_owner) <= 16 else 0
+                extra_tasks.append(asyncio.create_task(monitoring.notification_worker(bot, owner_id, set(servers))))
                 logger.info("Интеграция 3X-UI включена.")
             else:
                 logger.info("Интеграция 3X-UI отключена в .env.")
