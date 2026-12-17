@@ -318,6 +318,29 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(XUIError):
             reality_link(inbound, "test", "vpn.example.com")
 
+    async def test_admin_user_listing_and_sync_authorization(self):
+        with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"}):
+            import bot
+        await db.register_user(456, "testuser", "<Test>")
+        users, total = await db.get_admin_users(1, 1)
+        self.assertEqual(total, 2)
+        self.assertEqual(users[0]["telegram_id"], 456)
+        service = SimpleNamespace(sync_user=AsyncMock(return_value="vless://DO_NOT_SHOW"))
+        message = SimpleNamespace(text="/admin_user 456", from_user=SimpleNamespace(id=123),
+                                  answer=AsyncMock(), chat=SimpleNamespace(type="private"))
+        with patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"123"}), patch.object(bot, "vpn_service", service):
+            await bot.admin_user_handler(message)
+            self.assertIn("&lt;Test&gt;", message.answer.await_args.args[0])
+            self.assertNotIn("vless://", message.answer.await_args.args[0])
+            message.text = "/admin_sync 456"
+            await bot.admin_sync_handler(message)
+            service.sync_user.assert_awaited_once_with(456)
+            self.assertNotIn("vless://", message.answer.await_args.args[0])
+            message.from_user.id = 456
+            await bot.admin_sync_handler(message)
+            self.assertEqual(service.sync_user.await_count, 1)
+            self.assertEqual(message.answer.await_args.args[0], "Команда недоступна.")
+
 
 if __name__ == "__main__":
     unittest.main()

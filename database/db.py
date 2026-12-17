@@ -1764,3 +1764,18 @@ async def save_subscription_notice(notice: dict) -> None:
             VALUES (?, ?, ?, ?)
         """, (notice["subscription_id"], notice["expires_at"], notice["stage"], get_current_time()))
         await conn.commit()
+
+
+async def get_admin_users(page: int = 1, page_size: int = 10) -> tuple[list[dict], int]:
+    """Пагинация владельца; не возвращает UUID, ключи или API-токены."""
+    if not 1 <= page <= 100000 or not 1 <= page_size <= 20:
+        raise ValueError("Некорректная страница.")
+    async with db_connection() as conn:
+        conn.row_factory = aiosqlite.Row
+        cur = await conn.execute("SELECT COUNT(*) FROM users")
+        total = (await cur.fetchone())[0]
+        cur = await conn.execute("""
+            SELECT telegram_id, username, first_name, balance FROM users
+            ORDER BY id DESC LIMIT ? OFFSET ?
+        """, (page_size, (page - 1) * page_size))
+        return [dict(row) for row in await cur.fetchall()], total

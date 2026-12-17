@@ -32,6 +32,7 @@ from database.db import (
     PAID_TARIFF_CODES,
     get_vpn_clients,
     get_admin_stats,
+    get_admin_users,
     get_vpn_pending_users,
 )
 
@@ -917,8 +918,117 @@ async def admin_handler(message: Message):
         f"Уведомления: {notifications}",
         "",
         "<i>Данные SQLite; доступность VPN и фактическую нагрузку проверяй в 3X-UI.</i>",
+        "",
+        "/admin_users — список пользователей",
+        "/admin_user ID — карточка пользователя",
+        "/admin_sync ID — синхронизировать доступ по базе",
     ]
     await message.answer("\n".join(lines))
+
+
+async def require_owner(message: Message) -> bool:
+    if message.chat.type != "private" or message.from_user is None:
+        return False
+    if not is_owner(message.from_user.id):
+        await message.answer("Команда недоступна.")
+        return False
+    return True
+
+
+def admin_number(value: str, maximum: int = 2**63 - 1) -> int | None:
+    if not value.isascii() or not value.isdecimal() or len(value) > 19:
+        return None
+    number = int(value)
+    return number if 0 < number <= maximum else None
+
+
+@dp.message(Command("admin_users"))
+async def admin_users_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    page = 1 if len(args) == 1 else admin_number(args[1], 100000) if len(args) == 2 else None
+    if page is None:
+        await message.answer("Формат: /admin_users [номер страницы]")
+        return
+    users, total = await get_admin_users(page)
+    pages = max(1, (total + 9) // 10)
+    if page > pages:
+        await message.answer(f"Такой страницы нет. Всего страниц: {pages}.")
+        return
+    lines = [section_title("Пользователи"), f"Страница {page}/{pages} · всего {total}", ""]
+    for user in users:
+        name = escape(str(user["first_name"] or "Без имени")[:80])
+        uname = escape(str(user["username"] or "")[:64])
+        lines.append(f"<b>{name}</b>" + (f" · @{uname}" if uname else ""))
+        lines.append(f"ID: <code>{user['telegram_id']}</code>")
+    lines += ["", "/admin_user ID — подробности"]
+    if page < pages:
+        lines.append(f"Следующая: /admin_users {page + 1}")
+    if page > 1:
+        lines.append(f"Предыдущая: /admin_users {page - 1}")
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("admin_user"))
+async def admin_user_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    uid = admin_number(args[1]) if len(args) == 2 else None
+    if uid is None:
+        await message.answer("Формат: /admin_user ID")
+        return
+    user = await get_user(uid)
+    if user is None:
+        await message.answer("Пользователь не найден.")
+        return
+    subscription = await get_active_subscription(uid)
+    clients = await get_vpn_clients(uid)
+    name = escape(str(user["first_name"] or "Без имени")[:80])
+    lines = [section_title("Пользователь"), f"<b>{name}</b> · <code>{uid}</code>",
+             f"Баланс: {format_money(user['balance'])}",
+             f"START использован: {'да' if await has_used_start(uid) else 'нет'}", ""]
+    if subscription:
+        lines.extend([f"Тариф: <b>{escape(subscription['tariff_code'])}</b>",
+                      f"До: {format_subscription_date(subscription['expires_at'])}",
+                      f"Одновременные IP: {subscription['device_limit']}"])
+    else:
+        lines.append("Активной подписки нет.")
+    lines.append("")
+    lines.append(f"Ключи отмечены активными в БД: {sum(bool(c['enabled']) for c in clients)}")
+    for row in clients[:10]:
+        lines.append(f"• inbound {row['inbound_id']}: "
+                     + ("активен в БД" if row["enabled"] else "отключён в БД"))
+    lines += ["", f"/admin_sync {uid} — сверить доступ с подпиской"]
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("admin_sync"))
+async def admin_sync_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    uid = admin_number(args[1]) if len(args) == 2 else None
+    if uid is None:
+        await message.answer("Формат: /admin_sync ID")
+        return
+    if await get_user(uid) is None:
+        await message.answer("Пользователь не найден.")
+        return
+    if vpn_service is None:
+        await message.answer("Интеграция 3X-UI отключена.")
+        return
+    try:
+        # Не показываем владельцу VLESS-ключи других пользователей.
+        await vpn_service.sync_user(uid)
+    except XUIError:
+        await message.answer("Синхронизация пока не выполнена. Фоновая задача повторит попытку.")
+    except Exception:
+        logger.warning("Ошибка административной синхронизации.")
+        await message.answer("Временная ошибка синхронизации.")
+    else:
+        await message.answer("Синхронизация завершена. Срок и баланс не изменены.")
 
 
 async def check_xui_connection() -> None:
