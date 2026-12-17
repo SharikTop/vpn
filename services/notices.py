@@ -12,9 +12,13 @@ from database import db
 logger = logging.getLogger(__name__)
 
 
-def notice_text(notice: dict) -> str:
+def notice_text(notice: dict, lang: str = "ru") -> str:
     name = escape(notice["tariff_code"])
     date = datetime.fromisoformat(notice["expires_at"]).strftime("%d.%m.%Y")
+    if lang == "en":
+        if notice["stage"] == "expired":
+            return f"<b>NORDKEY / Subscription</b>\n\nYour <b>{name}</b> plan expired on {date}.\nOpen your subscription to choose a plan."
+        return f"<b>NORDKEY / Subscription</b>\n\nYour <b>{name}</b> plan expires on {date}.\nCheck your subscription to keep access."
     if notice["stage"] == "expired":
         return f"<b>NORDKEY / Подписка</b>\n\nСрок тарифа <b>{name}</b> закончился {date}.\nОткрой подписку, чтобы выбрать дальнейший тариф."
     return f"<b>NORDKEY / Подписка</b>\n\nТариф <b>{name}</b> заканчивается {date}.\nПроверь подписку, чтобы сохранить доступ."
@@ -26,10 +30,11 @@ async def send_due_notices(bot, *, pause: float = 0.1) -> int:
         if not await db.notice_is_current(notice):
             continue
         try:
+            lang = await db.get_user_language(notice["telegram_id"])
             await bot.send_message(
-                notice["telegram_id"], notice_text(notice),
+                notice["telegram_id"], notice_text(notice, lang),
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="Моя подписка", callback_data="subscription:refresh")]
+                    [InlineKeyboardButton(text="My subscription" if lang == "en" else "Моя подписка", callback_data="subscription:refresh")]
                 ]),
             )
         except TelegramRetryAfter:
@@ -55,7 +60,13 @@ async def notice_worker(bot) -> None:
         await asyncio.sleep(60)
 
 
-def referral_notice_text(notice: dict) -> str:
+def referral_notice_text(notice: dict, lang: str = "ru") -> str:
+    if lang == "en":
+        if notice["kind"] == "rewarded":
+            return ("<b>NORDKEY / Referrals</b>\n\n🎁 <b>Bonus awarded!</b>\n\n"
+                    f"Your friend made their first confirmed purchase. Your bonus: <b>+{notice['days']} days.</b>")
+        return ("<b>NORDKEY / Referrals</b>\n\n👋 <b>You have a new referral!</b>\n\n"
+                "A new user registered through your link.\n\nBonus days are awarded after their first real purchase.")
     if notice["kind"] == "rewarded":
         return (
             "<b>NORDKEY / Приглашения</b>\n\n"
@@ -74,10 +85,11 @@ async def send_referral_notices(bot, *, pause: float = 0.1) -> int:
     sent = 0
     for notice in await db.get_pending_referral_notices():
         try:
+            lang = await db.get_user_language(notice["inviter_id"])
             await bot.send_message(
-                notice["inviter_id"], referral_notice_text(notice),
+                notice["inviter_id"], referral_notice_text(notice, lang),
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="Мои приглашения", callback_data="profile:referral")]
+                    [InlineKeyboardButton(text="My referrals" if lang == "en" else "Мои приглашения", callback_data="profile:referral")]
                 ]),
             )
         except TelegramRetryAfter as error:

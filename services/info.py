@@ -1,0 +1,109 @@
+"""User help, official support and honest product information."""
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from keyboards.inline import menu_button
+from services.i18n import tr, language
+
+SUPPORT_URL = "https://t.me/NordKeySupport"
+HAPP_URL = "https://happ.info/"
+PLATFORMS = {
+    "android": ("Android", "🤖"),
+    "ios": ("iOS / iPadOS", "📱"),
+    "windows": ("Windows", "💻"),
+    "macos": ("macOS", "🍏"),
+}
+
+def heading(ru, en):
+    return "<b>NORDKEY</b>  /  " + tr(ru,en)
+
+def button(ru, en, data):
+    return InlineKeyboardButton(text=tr(ru,en), callback_data=data)
+
+def support_button():
+    return InlineKeyboardButton(text=tr("💬 Написать в поддержку","💬 Contact support"),url=SUPPORT_URL)
+
+def install_button():
+    return InlineKeyboardButton(text=tr("Скачать Happ","Download Happ"),url=HAPP_URL)
+
+def plan_button():
+    return button("🔑 Получить VPN-ключ","🔑 Get VPN key","vpn:key")
+
+def markup(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[*rows,[menu_button()]])
+
+def screen(section):
+    if section == "help":
+        text = heading("Помощь","Help") + tr(
+            "\n\n<b>Подключение NordKey</b>\n\nВыбери свою платформу. Для работы нужен активный тариф и приложение с поддержкой VLESS + REALITY.",
+            "\n\n<b>Connect to NordKey</b>\n\nChoose your platform. You need an active plan and an app that supports VLESS + REALITY.")
+        kb=markup(
+            [InlineKeyboardButton(text=f"{PLATFORMS[p][1]} {PLATFORMS[p][0]}",callback_data=f"help:{p}") for p in ("android","ios")],
+            [InlineKeyboardButton(text=f"{PLATFORMS[p][1]} {PLATFORMS[p][0]}",callback_data=f"help:{p}") for p in ("windows","macos")],
+            [button("Не работает VPN?","VPN not working?","help:faq")],
+            [support_button()])
+    elif section == "support":
+        text=heading("Поддержка","Support")+tr(
+            "\n\n<b>Нужна помощь?</b>\n\nНапиши нам в официальный аккаунт @NordKeySupport. Поможем с подключением, подпиской и настройкой VPN.\n\n"
+            "<blockquote>Укажи Telegram ID из профиля, модель устройства, ОС и опиши ошибку. При необходимости приложи скриншот без персональных данных.</blockquote>\n\n"
+            "<i>Никогда не отправляй VPN-ключи, пароли, коды входа или платёжные данные — даже в поддержку.</i>",
+            "\n\n<b>Need a hand?</b>\n\nContact our official account @NordKeySupport for help with connection, subscription or VPN setup.\n\n"
+            "<blockquote>Include your Telegram ID from Profile, device model, OS and a description of the issue. If needed, attach a screenshot with private information removed.</blockquote>\n\n"
+            "<i>Never send VPN keys, passwords, login codes or payment information — even to support.</i>")
+        kb=markup([support_button()],[button("Инструкции","Setup guides","menu:help")])
+    elif section == "language":
+        active=language.get()
+        text=heading("Язык","Language")+tr(
+            "\n\nВыбери язык интерфейса. Настройка сохранится после перезапуска.",
+            "\n\nChoose your interface language. Your selection is saved across restarts.")
+        kb=markup([InlineKeyboardButton(text=("✓ " if active=="ru" else "")+"🇷🇺 Русский",callback_data="lang:set:ru")],
+                  [InlineKeyboardButton(text=("✓ " if active=="en" else "")+"🇬🇧 English",callback_data="lang:set:en")])
+    elif section == "about":
+        text=heading("О NordKey","About NordKey")+tr(
+            "\n\n<i>Приватность без границ</i>\n\nNordKey — VPN-сервис на базе VLESS + REALITY. Управляй доступом, сроком и настройками подключения прямо в Telegram.\n\n"
+            "<b>Возможности</b>\n• Пробный START: 30 дней, 10 ГБ, 1 IP.\n• Платные тарифы: безлимитный трафик, больше одновременных IP.\n"
+            "• Выбор доступной локации согласно тарифу.\n• Подключение на Android, iOS, Windows и macOS.\n\n"
+            "<i>Платёжная система пока не подключена. Доступность серверов зависит от текущей конфигурации.</i>\n\nВерсия бота: <b>2.2</b>",
+            "\n\n<i>Privacy without borders</i>\n\nNordKey is a VPN service based on VLESS + REALITY. Manage your access, expiry and connection settings right in Telegram.\n\n"
+            "<b>Features</b>\n• START trial: 30 days, 10 GB, 1 IP.\n• Paid plans: unlimited traffic, more simultaneous IPs.\n"
+            "• Choose available locations according to your plan.\n• Connect on Android, iOS, Windows and macOS.\n\n"
+            "<i>Online payments are not connected yet. Server availability depends on the current configuration.</i>\n\nBot version: <b>2.2</b>")
+        kb=markup([button("Тарифы","Plans","tariff:list"),button("Помощь","Help","menu:help")],[support_button()])
+    else:
+        raise ValueError("Unknown screen")
+    return text,kb
+
+def help_detail(topic):
+    if topic == "faq":
+        text=heading("Диагностика","Troubleshooting")+tr(
+            "\n\n<b>Если VPN не подключается</b>\n\n1. Проверь срок подписки в разделе «Моя подписка».\n"
+            "2. Проверь, что используешь ключ выбранного сервера; после смены локации нужен новый ключ.\n"
+            "3. Отключи другой VPN или конфликтующий прокси.\n4. Обнови клиент, заново импортируй ключ, проверь интернет и дату устройства.\n"
+            "5. Для START проверь остаток трафика. Если лимит IP исчерпан, отключи лишние подключения.\n\n"
+            "Не помогло? Напиши в поддержку. Не отправляй ключ или пароли.",
+            "\n\n<b>If VPN will not connect</b>\n\n1. Check your subscription expiry in My subscription.\n"
+            "2. Make sure your key matches the selected server; switching locations requires a new key.\n"
+            "3. Disconnect other VPNs or conflicting proxies.\n4. Update the app, import the key again, check your internet and device date.\n"
+            "5. For START, check remaining traffic. If the IP limit is reached, disconnect extra connections.\n\n"
+            "Still having trouble? Contact support. Never share keys or passwords.")
+        return text,markup([support_button()],[button("‹ Инструкции","‹ Setup guides","menu:help")])
+    if topic not in PLATFORMS:
+        return None
+    name=PLATFORMS[topic][0]
+    install={
+        "android": ("Установи Happ из Google Play или APK с официального сайта.","Install Happ from Google Play or the APK from its official site."),
+        "ios": ("Установи Happ через ссылку App Store на официальном сайте.","Install Happ using the App Store link on its official site."),
+        "windows": ("Скачай Windows-версию Happ с официального сайта и установи её.","Download the Windows version of Happ from its official site and install it."),
+        "macos": ("Скачай версию Happ для macOS с официального сайта и установи её.","Download and install the macOS version of Happ from its official site."),
+    }[topic]
+    connect=tr("Нажми подключение и разреши VPN-конфигурацию, если система попросит.",
+               "Connect and allow the VPN configuration if your system prompts you.") if topic in ("android","ios") else tr(
+               "Выбери импортированный сервер и включи подключение. Если нужен VPN для всего устройства, выбери TUN/VPN-режим при его наличии и разреши необходимые системные запросы.",
+               "Select the imported server and connect. For whole-device VPN, choose TUN/VPN mode if available and approve the necessary system prompts.")
+    text=heading("Помощь","Help")+f"\n\n<b>{name}</b>\n\n"+tr("1. ","1. ")+tr(*install)+tr(
+        "\n\n2. В NordKey открой «Моя подписка» → «Получить VPN-ключ». Скопируй ссылку.\n\n"
+        "3. Открой Happ, нажми «+» или пункт импорта и выбери вставку из буфера обмена.\n\n4. ",
+        "\n\n2. In NordKey, open My subscription → Get VPN key. Copy the link.\n\n"
+        "3. Open Happ, tap + or the import option, then choose Paste from Clipboard.\n\n4. ")+connect+tr(
+        "\n\n<i>Названия кнопок могут отличаться в разных версиях приложения. Никому не передавай свой ключ.</i>",
+        "\n\n<i>Button names may differ between app versions. Never share your key.</i>")
+    return text,markup([install_button()],[plan_button()],[button("Не работает VPN?","VPN not working?","help:faq")],
+                       [button("‹ Инструкции","‹ Setup guides","menu:help")])

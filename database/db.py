@@ -122,6 +122,14 @@ async def init_db() -> None:
             ON users (telegram_id)
         """)
 
+        # Язык интерфейса — отдельная настройка, не меняет финансовые данные.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS user_settings (
+                telegram_id INTEGER PRIMARY KEY REFERENCES users(telegram_id),
+                language TEXT NOT NULL DEFAULT 'ru' CHECK(language IN ('ru','en'))
+            )
+        """)
+
         # Непрозрачный токен ссылки не раскрывает Telegram ID владельца.
         await db.execute("""
             CREATE TABLE IF NOT EXISTS referral_links (
@@ -2123,3 +2131,27 @@ async def retry_referral_notice(notice: dict, delay_seconds: int = 60) -> None:
             WHERE invited_id=? AND kind=? AND processed_at IS NULL
         """, (next_at, notice["invited_id"], notice["kind"]))
         await conn.commit()
+
+async def get_user_language(telegram_id: int) -> str:
+    """Existing and unregistered users default to Russian."""
+    async with db_connection() as conn:
+        cur = await conn.execute("SELECT language FROM user_settings WHERE telegram_id=?", (telegram_id,))
+        row = await cur.fetchone()
+        return row[0] if row and row[0] in {"ru", "en"} else "ru"
+
+
+async def set_user_language(telegram_id: int, code: str) -> bool:
+    """Persist only explicit supported selections for registered users."""
+    if code not in {"ru", "en"}:
+        raise ValueError("Unsupported language.")
+    async with db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        cur = await conn.execute("SELECT 1 FROM users WHERE telegram_id=?", (telegram_id,))
+        if not await cur.fetchone():
+            return False
+        await conn.execute("""
+            INSERT INTO user_settings (telegram_id,language) VALUES (?,?)
+            ON CONFLICT(telegram_id) DO UPDATE SET language=excluded.language
+        """, (telegram_id,code))
+        await conn.commit()
+        return True

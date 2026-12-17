@@ -92,10 +92,16 @@ async def traffic_alert(bot, row, used):
         if await cur.fetchone():
             return
     try:
-        msg = ("Лимит VPN-трафика исчерпан." if stage == 100
-               else "Использовано не менее 80% лимита VPN-трафика.")
-        await bot.send_message(row["telegram_id"], "NORDKEY / Трафик\n\n" + msg +
-                               "\nПроверь раздел «Моя подписка».", parse_mode=None)
+        lang = await db.get_user_language(row["telegram_id"])
+        if lang == "en":
+            msg = ("VPN traffic limit reached." if stage == 100
+                   else "At least 80% of your VPN traffic allowance has been used.")
+            text = "NORDKEY / Traffic\n\n" + msg + "\nCheck My subscription."
+        else:
+            msg = ("Лимит VPN-трафика исчерпан." if stage == 100
+                   else "Использовано не менее 80% лимита VPN-трафика.")
+            text = "NORDKEY / Трафик\n\n" + msg + "\nПроверь раздел «Моя подписка»."
+        await bot.send_message(row["telegram_id"], text, parse_mode=None)
     except (TelegramForbiddenError, TelegramBadRequest):
         pass
     except Exception:
