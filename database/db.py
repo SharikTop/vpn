@@ -25,6 +25,14 @@ SUBSCRIPTION_DURATION_DAYS = 30
 # Лимит START — 10 ГБ.
 # Используем двоичные гигабайты: 10 * 1024^3 байт.
 START_TRAFFIC_LIMIT = 10 * 1024 ** 3
+PAID_TARIFF_CODES = frozenset({"STANDARD", "PREMIUM"})
+
+
+class StartAlreadyUsedError(ValueError):
+    """Бесплатный тариф START уже был активирован."""
+
+    def __init__(self) -> None:
+        super().__init__("Бесплатный тариф START можно активировать только один раз.")
 
 
 # ==========================================
@@ -90,6 +98,7 @@ async def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     async with db_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
 
         # ----------------------------------
         # ПОЛЬЗОВАТЕЛИ
@@ -240,6 +249,25 @@ async def init_db() -> None:
             CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_subscription
             ON subscriptions (telegram_id)
             WHERE status = 'active'
+        """)
+
+        # Пожизненная история активации START по telegram_id.
+        # Без внешнего ключа: удаление профиля не должно возвращать пробный тариф.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS start_activations (
+                telegram_id INTEGER PRIMARY KEY,
+                activated_at TEXT NOT NULL
+            )
+        """)
+
+        # Миграция старой БД: учитываем START в любом статусе.
+        # Повторный запуск безопасен, ранее сохранённая отметка не меняется.
+        await db.execute("""
+            INSERT OR IGNORE INTO start_activations (telegram_id, activated_at)
+            SELECT telegram_id, MIN(started_at)
+            FROM subscriptions
+            WHERE tariff_code = 'START'
+            GROUP BY telegram_id
         """)
 
         # ----------------------------------
@@ -641,6 +669,15 @@ async def get_active_subscription(
 # ПОКУПКА И ПРОДЛЕНИЕ ТАРИФА
 # ==========================================
 
+async def has_used_start(telegram_id: int) -> bool:
+    """Проверка для интерфейса; окончательное решение принимает purchase_tariff."""
+    async with db_connection() as db:
+        cursor = await db.execute("""
+            SELECT 1 FROM start_activations WHERE telegram_id = ?
+        """, (telegram_id,))
+        return await cursor.fetchone() is not None
+
+
 async def purchase_tariff(
     telegram_id: int,
     tariff_code: str
@@ -648,13 +685,14 @@ async def purchase_tariff(
     """
     Покупает тариф за внутренний баланс.
 
-    Если у пользователя уже есть активный тариф:
-    - разрешено продление только того же тарифа;
-    - дополнительные 30 дней добавляются к окончанию
-      текущей подписки.
+    START доступен только один раз за всё время по telegram_id.
+    При переходе с START на платный тариф старая подписка отменяется,
+    новый платный период начинается с момента покупки.
+    При продлении того же платного тарифа дни добавляются
+    к окончанию текущей подписки. Смена между платными тарифами
+    пока не поддерживается.
 
-    Если подписки нет:
-    - создаётся новая подписка на 30 дней.
+    Если активной подписки нет, создаётся новая на 30 дней.
 
     Списание денег, создание подписки и запись операции
     происходят в одной SQLite-транзакции.
@@ -665,12 +703,12 @@ async def purchase_tariff(
     """
 
     tariff_code = tariff_code.upper()
-    current_time = get_current_time()
 
     async with db_connection() as db:
 
         try:
             await db.execute("BEGIN IMMEDIATE")
+            current_time = get_current_time()
 
             # Проверяем наличие пользователя.
             cursor = await db.execute("""
@@ -713,6 +751,18 @@ async def purchase_tariff(
                 updated_at
             ) = tariff
 
+            # Защита от повторной активации, включая старые callback-кнопки.
+            # Запись выполняется в той же транзакции, что и сама подписка;
+            # PRIMARY KEY и BEGIN IMMEDIATE защищают от одновременных запросов.
+            if tariff_code == "START":
+                cursor = await db.execute("""
+                    INSERT INTO start_activations (telegram_id, activated_at)
+                    VALUES (?, ?)
+                    ON CONFLICT(telegram_id) DO NOTHING
+                """, (telegram_id, current_time))
+                if cursor.rowcount == 0:
+                    raise StartAlreadyUsedError()
+
             # Проверяем существующую активную подписку.
             cursor = await db.execute("""
                 SELECT id, tariff_code, expires_at
@@ -742,21 +792,39 @@ async def purchase_tariff(
 
                 active_subscription = None
 
-            # Пока разрешено только продление того же тарифа.
+            # START -> платный тариф разрешён. Между платными тарифами
+            # сохраняем прежнее ограничение на смену тарифа.
+            is_start_upgrade = (
+                active_subscription is not None
+                and active_subscription[1] == "START"
+                and tariff_code in PAID_TARIFF_CODES
+            )
             if (
                 active_subscription is not None
                 and active_subscription[1] != tariff_code
+                and not is_start_upgrade
             ):
                 raise ValueError(
                     "У тебя уже действует другой тариф. "
                     "Смена тарифа пока не поддерживается."
                 )
 
-            # Проверяем баланс.
+            # Проверяем баланс до отмены бесплатной подписки.
             if balance < price:
                 raise ValueError(
                     "Недостаточно средств на балансе."
                 )
+
+            if is_start_upgrade:
+                # Сохраняем историю START, но прекращаем доступ по нему.
+                # Новый платный период начнётся сейчас, а не в конце START.
+                await db.execute("""
+                    UPDATE subscriptions
+                    SET status = 'cancelled',
+                        updated_at = ?
+                    WHERE id = ?
+                """, (current_time, active_subscription[0]))
+                active_subscription = None
 
             # Списываем стоимость тарифа.
             if price > 0:

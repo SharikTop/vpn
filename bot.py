@@ -23,7 +23,9 @@ from database.db import (
     get_active_subscription,
     get_subscription_devices,
     purchase_tariff,
-    
+    has_used_start,
+    StartAlreadyUsedError,
+    PAID_TARIFF_CODES,
 )
 
 from keyboards.reply import main_reply_keyboard
@@ -94,11 +96,11 @@ def format_money(kopecks: int) -> str:
     return f"{rubles:,}".replace(",", " ") + f",{remainder:02d} ₽"
 
 def format_subscription_date(date_string: str) -> str:
-    """Форматирует дату подписки с указанием времени UTC."""
+    """Форматирует дату подписки в формате ДД.ММ.ГГГГ."""
 
     try:
         date_object = datetime.fromisoformat(date_string)
-        return date_object.strftime("%d.%m.%Y в %H:%M UTC")
+        return date_object.strftime("%d.%m.%Y")
 
     except (ValueError, TypeError):
         return "Неизвестно"
@@ -306,7 +308,8 @@ def get_tariffs_text() -> str:
         "<blockquote>"
         "🔹 <b>START — Бесплатно</b>\n"
         "• 1 устройство\n"
-        "• 10 ГБ трафика"
+        "• 10 ГБ трафика\n"
+        "• Активация только один раз"
         "</blockquote>\n"
 
         "<blockquote>"
@@ -479,16 +482,35 @@ async def tariff_select_handler(callback: CallbackQuery):
         await callback.answer("Этот тариф сейчас недоступен.", show_alert=True)
         return
 
-    active_subscription = await get_active_subscription(callback.from_user.id)
-    if active_subscription and active_subscription.get("tariff_code") != tariff_code:
-        await callback.answer(
-            "У тебя уже есть активная подписка другого тарифа. Смена тарифа пока недоступна.",
-            show_alert=True
-        )
+    if tariff_code == "START" and await has_used_start(callback.from_user.id):
+        await callback.answer(str(StartAlreadyUsedError()), show_alert=True)
         return
 
+    active_subscription = await get_active_subscription(callback.from_user.id)
+    if active_subscription and active_subscription["tariff_code"] != tariff_code:
+        if not (
+            active_subscription["tariff_code"] == "START"
+            and tariff_code in PAID_TARIFF_CODES
+        ):
+            await callback.answer(
+                "У тебя уже есть активная подписка другого тарифа. Смена тарифа пока недоступна.",
+                show_alert=True
+            )
+            return
+
+    description = tariff_description(tariff)
+    if (
+        active_subscription
+        and active_subscription["tariff_code"] == "START"
+        and tariff_code in PAID_TARIFF_CODES
+    ):
+        description += (
+            "\n\n⚠️ Оставшиеся дни START не переносятся. "
+            "Платный тариф начнёт действовать сразу после покупки."
+        )
+
     await callback.message.edit_text(
-        tariff_description(tariff),
+        description,
         reply_markup=tariff_confirm_keyboard(tariff_code)
     )
     await callback.answer()
@@ -500,17 +522,20 @@ async def tariff_purchase_handler(callback: CallbackQuery):
     tariff_code = callback.data.split(":", 2)[2].upper()
 
     try:
-        await purchase_tariff(
+        purchase = await purchase_tariff(
             telegram_id=callback.from_user.id,
             tariff_code=tariff_code
         )
+    except StartAlreadyUsedError as error:
+        await callback.answer(str(error), show_alert=True)
+        return
     except ValueError as error:
         error_text = str(error)
         if "баланс" in error_text.lower() or "недостаточно" in error_text.lower():
             message_text = (
                 "❌ <b>Недостаточно средств</b>\n\n"
                 "Пополнить баланс пока нельзя: платёжная система ещё не подключена. "
-                "Попробуй бесплатный тариф START или вернись позже."
+                "Вернись позже или выбери START, если ещё не активировал его."
             )
         else:
             message_text = f"⚠️ <b>Не удалось оформить подписку</b>\n\n{escape(error_text)}"
@@ -533,18 +558,8 @@ async def tariff_purchase_handler(callback: CallbackQuery):
         await callback.answer("Техническая ошибка.", show_alert=True)
         return
 
-    tariff = await get_tariff(tariff_code)
-    subscription = await get_active_subscription(callback.from_user.id)
-    expires_at = subscription.get("expires_at") if subscription else None
-    if expires_at:
-        try:
-            expires_text = datetime.fromisoformat(expires_at).strftime("%d.%m.%Y %H:%M")
-        except (ValueError, TypeError):
-            expires_text = str(expires_at)
-    else:
-        expires_text = "через 30 дней"
-
-    tariff_name = escape(tariff["name"] if tariff else tariff_code)
+    expires_text = format_subscription_date(purchase["expires_at"])
+    tariff_name = escape(purchase["tariff_name"])
     await callback.message.edit_text(
         "🎉 <b>Подписка успешно оформлена!</b>\n\n"
         f"📦 Тариф: <b>{tariff_name}</b>\n"
