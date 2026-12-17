@@ -94,7 +94,7 @@ class InfoTest(unittest.IsolatedAsyncioTestCase):
         for lang in ("ru","en"):
             token=language.set(lang)
             try:
-                for section in ("help","support","language","about"):
+                for section in ("help","support","language","about","documents","rules","privacy"):
                     action=callback("menu:"+section)
                     await self.bot.info_handler(action)
                     text=action.message.edit_text.await_args.args[0]
@@ -109,7 +109,7 @@ class InfoTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual({b.callback_data for b in buttons(kb) if b.callback_data and b.callback_data.startswith("help:")},
                                          {"help:android","help:ios","help:windows","help:macos","help:faq"})
                     if section=="about":
-                        self.assertIn("2.6",text)
+                        self.assertIn("2.9",text)
                     if section=="language":
                         self.assertEqual({b.callback_data for b in buttons(kb) if b.text.startswith("✓")},{"lang:set:"+lang})
             finally:language.reset(token)

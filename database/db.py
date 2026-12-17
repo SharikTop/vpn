@@ -2065,7 +2065,7 @@ async def get_or_create_vpn_client(telegram_id: int, inbound_id: int, server_id:
         # Снова помечаем запись как потенциально активную до удалённой операции.
         # Даже если запрос оборвётся, её можно будет безопасно сверить.
         await db.execute("""
-            UPDATE vpn_clients SET enabled = 1, updated_at = ?
+            UPDATE vpn_clients SET enabled = 1, synced_expires_at = NULL, synced_tariff_code = NULL, updated_at = ?
             WHERE telegram_id = ? AND server_id = ? AND inbound_id = ?
         """, (get_current_time(), telegram_id, server_id, inbound_id))
         cursor = await db.execute("""

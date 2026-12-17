@@ -61,12 +61,46 @@ def screen(section):
             "\n\n<i>Приватность без границ</i>\n\nNordKey — VPN-сервис на базе VLESS + REALITY. Управляй доступом, сроком и настройками подключения прямо в Telegram.\n\n"
             "<b>Возможности</b>\n• Пробный START: 30 дней, 10 ГБ, 1 IP.\n• Платные тарифы: безлимитный трафик, больше одновременных IP.\n"
             "• Выбор доступной локации согласно тарифу.\n• Подключение на Android, iOS, Windows и macOS.\n\n"
-            "<i>Платёжная система пока не подключена. Доступность серверов зависит от текущей конфигурации.</i>\n\nВерсия бота: <b>2.6</b>",
+            "<i>Платёжная система пока не подключена. Доступность серверов зависит от текущей конфигурации.</i>\n\nВерсия бота: <b>2.9</b>",
             "\n\n<i>Privacy without borders</i>\n\nNordKey is a VPN service based on VLESS + REALITY. Manage your access, expiry and connection settings right in Telegram.\n\n"
             "<b>Features</b>\n• START trial: 30 days, 10 GB, 1 IP.\n• Paid plans: unlimited traffic, more simultaneous IPs.\n"
             "• Choose available locations according to your plan.\n• Connect on Android, iOS, Windows and macOS.\n\n"
-            "<i>Online payments are not connected yet. Server availability depends on the current configuration.</i>\n\nBot version: <b>2.6</b>")
-        kb=markup([button("Тарифы","Plans","tariff:list"),button("Помощь","Help","menu:help")],[support_button()])
+            "<i>Online payments are not connected yet. Server availability depends on the current configuration.</i>\n\nBot version: <b>2.9</b>")
+        kb=markup([button("Тарифы","Plans","tariff:list"),button("Помощь","Help","menu:help")],
+                  [button("Документы сервиса","Service documents","menu:documents")],[support_button()])
+    elif section=="documents":
+        text=heading("Документы","Documents")+tr(
+            "\n\nNordKey работает в предрелизном режиме. Здесь — актуальные сведения о тестовом доступе и данных бота. Полные документы будут подготовлены к коммерческому запуску.",
+            "\n\nNordKey is in pre-release. Here is information about test access and the bot's data. Full documents will be prepared for commercial launch.")
+        kb=markup([button("Правила тестового доступа","Test access rules","menu:rules")],
+                  [button("Обработка данных","Data handling","menu:privacy")],
+                  [button("‹ О NordKey","‹ About NordKey","menu:about")])
+    elif section=="rules":
+        text=heading("Правила тестового доступа","Test access rules")+tr(
+            "\n\n• START можно активировать один раз: 30 дней и 10 ГБ.\n"
+            "• У платных тарифов лимиты и срок указаны на экране покупки. Сейчас онлайн-оплаты нет: списания производятся только с имеющегося внутреннего баланса.\n"
+            "• Не передавай ключ другим людям. Лимит одновременных IP не равен числу устройств.\n"
+            "• Доступ зависит от активной подписки, лимитов и доступности панели. При смене локации старый ключ отключается.\n"
+            "• Не используй сервис для вредоносных действий, спама или несанкционированного доступа.\n\n"
+            "<i>Это информация о тестовом режиме, не публичная оферта. Вопросы — в поддержку.</i>",
+            "\n\n• START can be activated once: 30 days and 10 GB.\n"
+            "• Paid plan limits and duration are shown on the purchase screen. Online payment is unavailable; purchases only debit an existing internal balance.\n"
+            "• Do not share your key. Simultaneous IP limits are not device counts.\n"
+            "• Access depends on your subscription, limits and panel availability. Switching locations disables the previous key.\n"
+            "• Do not use the service for harmful activities, spam or unauthorized access.\n\n"
+            "<i>Test-mode information, not a public offer. Contact support with questions.</i>")
+        kb=markup([button("‹ Документы","‹ Documents","menu:documents")],[support_button()])
+    elif section=="privacy":
+        text=heading("Обработка данных","Data handling")+tr(
+            "\n\nДля работы бота хранятся Telegram ID, имя и имя пользователя (если доступны), язык, подписки, внутренний баланс, операции, промокоды и приглашения.\n\n"
+            "Для выдачи доступа используются идентификаторы VPN-клиентов, выбранная панель, срок и лимиты; панель предоставляет счётчики трафика. Резервные копии содержат данные базы.\n\n"
+            "Данные об обработке трафика и журналы зависят также от настроек VPN-панели, хостинга и сторонних приложений. Бот не подтверждает полное отсутствие логов.\n\n"
+            "По вопросам своих данных напиши @NordKeySupport. Не отправляй ключи и пароли. Политика конфиденциальности дорабатывается перед запуском.",
+            "\n\nThe bot stores Telegram ID, name and username (when available), language, subscriptions, internal balance, transactions, promo codes and referrals.\n\n"
+            "Access provisioning uses VPN client identifiers, selected panel, expiry and limits; the panel provides traffic counters. Backups contain database information.\n\n"
+            "Traffic processing and logs also depend on VPN panel, hosting and third-party app settings. The bot does not verify a no-logs claim.\n\n"
+            "For questions about your data, contact @NordKeySupport. Never send keys or passwords. The privacy policy is being finalized before launch.")
+        kb=markup([button("‹ Документы","‹ Documents","menu:documents")],[support_button()])
     else:
         raise ValueError("Unknown screen")
     return text,kb

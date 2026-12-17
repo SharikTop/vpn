@@ -53,13 +53,12 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance, security
+from services import info, monitoring, finance, security, readiness
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
 from keyboards.inline import (
     balance_keyboard,
-    deposit_amount_keyboard,
     history_keyboard,
     main_inline_keyboard,
     home_keyboard,
@@ -278,7 +277,7 @@ def subscription_keyboard(tariff_code: str | None = None) -> InlineKeyboardMarku
         [InlineKeyboardButton(text=tr('🌐 Серверы'), callback_data="server:list")],
         [InlineKeyboardButton(text=action, callback_data=target)],
         [
-            InlineKeyboardButton(text=tr('Устройства'), callback_data="subscription:devices"),
+            InlineKeyboardButton(text=tr("Подключения","Connections") if vpn_service else tr('Устройства'), callback_data="subscription:devices"),
             InlineKeyboardButton(text=tr('↻ Обновить'), callback_data="subscription:refresh"),
         ],
         [menu_button()],
@@ -427,6 +426,7 @@ def tariffs_keyboard(tariffs: list[dict], used_start: bool = False) -> InlineKey
             text=f"{TARIFF_ICONS.get(code, '◇')} {tariff['name']} — {format_tariff_price(tariff['price'])}",
             callback_data=f"tariff:select:{code}",
         )])
+    buttons.append([info.button("Правила доступа","Access rules","menu:rules")])
     buttons.append([menu_button()])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -464,7 +464,7 @@ def get_tariffs_text(tariffs: list[dict], used_start: bool = False) -> str:
                 '</blockquote>'
             )
         )
-    return section_title(tr('Тарифы')) + "\n\n" + "\n\n".join(cards)
+    return section_title(tr('Тарифы')) + "\n\n" + "\n\n".join(cards) + tr("\n\n<i>Онлайн-оплата недоступна. Платные тарифы оформляются только за имеющийся внутренний баланс.</i>", "\n\n<i>Online payments are unavailable. Paid plans only use an existing internal balance.</i>")
 
 
 def tariff_confirm_keyboard(tariff_code: str, token: str) -> InlineKeyboardMarkup:
@@ -662,6 +662,8 @@ async def tariff_select_handler(callback: CallbackQuery):
                                  "Could not open this plan. Please try again."),show_alert=True)
         return
     description = tariff_description(intent["tariff"])
+    if tariff_code in PAID_TARIFF_CODES:
+        description += tr("\n\nОплата спишется с внутреннего баланса; новых денежных платежей не будет.", "\n\nThe amount is debited from your internal balance; no external payment is made.")
     if intent["active"] and intent["active"][1] == "START" and tariff_code in PAID_TARIFF_CODES:
         description += tr("\n\n⚠️ Оставшиеся дни START не переносятся. Платный тариф начнёт действовать сразу после покупки.")
     description += tr(
@@ -765,6 +767,7 @@ def vpn_key_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=tr('🔑 Получить VPN-ключ'), callback_data="vpn:key")],
         [InlineKeyboardButton(text=tr('🌐 Серверы'), callback_data="server:list")],
         [InlineKeyboardButton(text=tr('‹ К подписке'), callback_data="subscription:refresh")],
+        [info.button("Как подключиться","How to connect","menu:help")],
         [menu_button()],
     ])
 
@@ -934,68 +937,33 @@ async def balance_refresh_handler(callback: CallbackQuery):
 # БАЛАНС: ПОПОЛНЕНИЕ
 # ==========================================
 
+def unavailable_top_up_screen():
+    text = section_title(tr("Пополнение")) + tr(
+        "\n\n<b>Онлайн-пополнение пока недоступно.</b>\n\n"
+        "Платёжная система не подключена. Деньги и платёжные данные не принимаются.\n"
+        "Если START ещё не активирован, его можно выбрать бесплатно в разделе тарифов.",
+        "\n\n<b>Online top-ups are not available yet.</b>\n\n"
+        "The payment system is not connected. No money or payment details are accepted.\n"
+        "If you have not used START yet, you can select it for free in Plans.")
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [info.button("Тарифы","Plans","tariff:list")],
+        [info.support_button()],
+        [info.button("‹ К профилю","‹ Profile","balance:back")],
+        [menu_button()]])
+    return text,kb
+
+
 @dp.callback_query(F.data == "balance:top_up")
 async def balance_top_up_handler(callback: CallbackQuery):
-
-    text = (
-        section_title(tr('Пополнение')) + tr('\n\nВыбери сумму, на которую хочешь пополнить счёт.\n\n💡 После подключения платёжной системы здесь появится возможность безопасной оплаты.')
-    )
-
-    await edit_screen(
-        callback,
-        text,
-        reply_markup=deposit_amount_keyboard()
-    )
-
+    await edit_screen(callback,*unavailable_top_up_screen())
     await callback.answer()
 
 
-# ==========================================
-# БАЛАНС: ВЫБОР СУММЫ
-# ==========================================
-
 @dp.callback_query(F.data.startswith("deposit:"))
 async def deposit_amount_handler(callback: CallbackQuery):
-
-    try:
-        amount_rubles = int(
-            callback.data.split(":")[1]
-        )
-
-    except (ValueError, IndexError):
-        await callback.answer(
-            tr('Некорректная сумма.'),
-            show_alert=True
-        )
-        return
-
-    # Разрешаем только суммы, которые есть на клавиатуре.
-    allowed_amounts = (100, 300, 500, 1000)
-
-    if amount_rubles not in allowed_amounts:
-        await callback.answer(
-            tr('Недопустимая сумма.'),
-            show_alert=True
-        )
-        return
-
-    text = (
-        section_title(tr('Пополнение')) + (
-            format(tr('\n\nСумма пополнения: <b>'), '') +
-            format(amount_rubles, '') +
-            format(tr(' ₽</b>\n\n⏳ <i>Платёжная система пока подключается.</i>\n\nСейчас оплатить и зачислить средства ещё нельзя. Мы сообщим, когда оплата станет доступна.'), '')
-        )
-    )
-
-    await edit_screen(
-        callback,
-        text,
-        reply_markup=deposit_amount_keyboard()
-    )
-
-    await callback.answer(
-        tr('Сумма выбрана.')
-    )
+    # Old keyboards may persist in Telegram; no amount creates a payment.
+    await edit_screen(callback,*unavailable_top_up_screen())
+    await callback.answer()
 
 
 # ==========================================
@@ -1092,7 +1060,7 @@ async def balance_history_handler(callback: CallbackQuery):
 # ИНФОРМАЦИОННЫЕ ЭКРАНЫ
 # ==========================================
 
-@dp.callback_query(F.data.in_({"menu:help", "menu:support", "menu:language", "menu:about"}))
+@dp.callback_query(F.data.in_({"menu:help", "menu:support", "menu:language", "menu:about", "menu:documents", "menu:rules", "menu:privacy"}))
 async def info_handler(callback: CallbackQuery):
     section = callback.data.split(":", 1)[1]
     text, keyboard = info.screen(section)
@@ -1201,6 +1169,7 @@ async def admin_handler(message: Message):
         "/admin_finance — финансовая аналитика",
         "/admin_security — безопасность",
         "/admin_audit — журнал действий",
+        "/admin_preflight — готовность к запуску",
         "/admin_maintenance ON/OFF CONFIRM — режим техработ",
         "/admin_servers — серверы и состояние",
         "/admin_server ID ON/OFF CONFIRM — включить/отключить дополнительный сервер",
@@ -1216,6 +1185,7 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="Техработы", callback_data="owner:maintenance")],
         [InlineKeyboardButton(text="Финансы", callback_data="owner:finance"),
          InlineKeyboardButton(text="Безопасность", callback_data="owner:security")],
+        [InlineKeyboardButton(text="Готовность к запуску", callback_data="owner:preflight")],
     ]))
 
 
@@ -1296,6 +1266,55 @@ def admin_number(value: str, maximum: int = 2**63 - 1) -> int | None:
         return None
     number = int(value)
     return number if 0 < number <= maximum else None
+
+
+async def preflight_screen():
+    state=await readiness.snapshot(vpn_service)
+    def mark(ok):
+        return "✓" if ok else "⚠️"
+    lines=[section_title("Готовность к запуску"),"",
+           f"{mark(state['schema'])} Схема базы: {'на месте' if state['schema'] else 'неполная'}",
+           f"{mark(state['owner'])} Владелец: {'настроен' if state['owner'] else 'не задан'}",
+           f"{mark(state['private_db'] and state['private_dir'])} Права файлов базы",
+           f"{mark(not state['maintenance'])} Техработы: {'включены' if state['maintenance'] else 'выключены'}",
+           f"{mark(not state['test_money'])} Тестовые операции: {'включены (выключить перед продажами)' if state['test_money'] else 'выключены'}",
+           f"{mark(state['copies'])} Локальные копии: {state['copies']}"]
+    age=state["backup_age_hours"]
+    if age is not None:
+        lines.append(f"{mark(age<=48)} Последняя копия: {age:.1f} ч назад")
+    restore=state["restore"]
+    if restore:
+        lines.append(f"{mark(restore[0]=='restore_check_ok')} Последняя проверка восстановления: "+
+                     ("успешна" if restore[0]=="restore_check_ok" else "ошибка")+" · "+escape(restore[1]))
+    else:
+        lines.append("⚠️ Проверка восстановления ещё не проводилась")
+    lines += ["", "<b>Серверы (последние замеры API)</b>"]
+    if not state["panels"]:
+        lines.append("⚠️ VPN отключён / диагностика")
+    for item in state["panels"]:
+        label={"ok":"панель отвечает","failed":"сбой","unknown":"нет свежего замера"}[item["state"]]
+        lines.append(f"{escape(item['id'])}: {label} · "+("включён" if item["enabled"] else "отключён")+
+                     (" · ⚠️ HTTP" if item["http"] else ""))
+    if state["pending"] is not None:
+        lines.append(f"Ожидают синхронизации: {state['pending']}")
+    lines += ["", "<b>До коммерческого запуска</b>",
+              "⚠️ Утвердить документы и сведения об операторе",
+              "⚠️ Проверить VPN с реального устройства и пропускную способность",
+              "⚠️ Настроить внешнюю защищённую резервную копию",
+              "⚠️ Платёжная система отключена",
+              "<i>Это техническая сводка, не автоматический допуск к продажам.</i>"]
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Серверы",callback_data="owner:servers"),
+         InlineKeyboardButton(text="Безопасность",callback_data="owner:security")],
+        [InlineKeyboardButton(text="Копии",callback_data="owner:backup")]])
+    return "\n".join(lines),kb
+
+
+@dp.message(Command("admin_preflight"))
+async def admin_preflight_handler(message: Message):
+    if await require_owner(message):
+        text,kb=await preflight_screen()
+        await message.answer(text,reply_markup=kb)
 
 
 AUDIT_LABELS = {
@@ -1766,6 +1785,10 @@ async def owner_menu_handler(callback: CallbackQuery):
         return
     action = callback.data.split(":",1)[1]
     await callback.answer()
+    if action == "preflight":
+        text,kb=await preflight_screen()
+        await callback.message.answer(text,reply_markup=kb)
+        return
     if action == "security":
         text,kb=await security_screen()
         await callback.message.answer(text,reply_markup=kb)
@@ -2096,6 +2119,7 @@ async def admin_servers_text() -> str:
         lines += [f"CPU: {cpu} · RAM: {ram}", ""]
     lines += ["Счётчик ключей не равен онлайн-клиентам; проверка API не является тестом скорости VPN.",
               "Добавь панель в .env и перезапусти бота.",
+              "/admin_server_check ID — проверить панель без включения",
               "/admin_server ID ON CONFIRM — открыть доступ",
               "/admin_server ID OFF CONFIRM — закрыть доступ и начать перенос на основной.",
               "Не удаляй старую панель из .env, пока остаются активные ключи."]
@@ -2106,6 +2130,37 @@ async def admin_servers_text() -> str:
 async def admin_servers_handler(message: Message):
     if await require_owner(message):
         await message.answer(await admin_servers_text())
+
+
+_server_check_lock=asyncio.Lock()
+
+
+@dp.message(Command("admin_server_check"))
+async def admin_server_check_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    if len(args)!=2:
+        await message.answer("Формат: /admin_server_check ID (например primary).")
+        return
+    server=vpn_service.servers.get(args[1].lower()) if vpn_service else None
+    if not server:
+        await message.answer("Панель не найдена в активной конфигурации.")
+        return
+    if _server_check_lock.locked():
+        await message.answer("Проверка панели уже выполняется.")
+        return
+    async with _server_check_lock:
+        await message.answer("Проверяю API панели без изменения доступа…")
+        result=await registry.probe(server)
+        vpn_service.health[server.id]=result
+        enabled=server.id in await registry.enabled_servers()
+        state="пройдена" if result.ok and result.xray_state not in {"stop","error"} else "не пройдена"
+        await message.answer(section_title("Проверка сервера")+f"\n\nСервер: <code>{escape(server.id)}</code>"
+                             f"\nПроверка: <b>{state}</b> · {result.elapsed_ms} мс"
+                             f"\nXray: {escape(result.xray_state or 'нет данных')}"
+                             f"\nДоступ пользователям: {'включён' if enabled else 'отключён'}"
+                             "\n\nНастройки, подписки и ключи не изменены. Это проверка API, не скорости VPN.")
 
 
 @dp.message(Command("admin_server"))

@@ -206,6 +206,60 @@ class MultiServerTest(unittest.IsolatedAsyncioTestCase):
                 await bot.server_list_handler(cb)
                 self.assertIn("START",cb.message.edit_text.await_args.args[0])
 
+    async def test_readonly_manual_check_disabled_panel(self):
+        await self.purchase()
+        before=await db.get_vpn_clients(123)
+        before_balance=await db.get_balance(123)
+        with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi","ADMIN_TELEGRAM_ID":"123"}):
+            import bot
+            with patch.object(bot,"vpn_service",self.service):
+                msg=SimpleNamespace(from_user=SimpleNamespace(id=123),chat=SimpleNamespace(type="private",id=123),
+                                    text="/admin_server_check de",answer=AsyncMock())
+                await bot.admin_server_check_handler(msg)
+                self.assertIn("пройдена",msg.answer.call_args.args[0])
+                self.assertIn("отключён",msg.answer.call_args.args[0])
+                text,_=await bot.preflight_screen()
+                self.assertIn("de: панель отвечает",text)
+        self.assertEqual(await reg.enabled_servers(),{"primary"})
+        self.assertEqual(self.panels["de"].add_count,0)
+        self.assertEqual(await db.get_vpn_clients(123),before)
+        self.assertEqual(await db.get_balance(123),before_balance)
+
+    async def test_failed_resync_does_not_leave_stale_success_marker(self):
+        await self.purchase()
+        self.assertEqual(await self.service.pending_users(),[])
+        with patch.object(self.servers["primary"].client,"upsert",AsyncMock(side_effect=XUIError("temporary failure"))):
+            with self.assertRaises(XUIError):
+                await self.service.sync_user(123)
+        self.assertEqual(await self.service.pending_users(),[123])
+        self.assertTrue(next(iter(self.panels["primary"].clients.values()))[1]["enable"])
+        await self.service.sync_user(123)
+        self.assertEqual(await self.service.pending_users(),[])
+        self.assertEqual(self.panels["primary"].add_count,1)
+
+    async def test_parallel_12_user_switch_mock_panels(self):
+        await self.enable("de")
+        users=list(range(1000,1012))
+        for uid in users:
+            await db.register_user(uid,None,"Synthetic")
+            await db.admin_credit_test_balance(1,uid,100000,f"switch-{uid}")
+            await db.purchase_tariff(uid,"STANDARD")
+        semaphore=asyncio.Semaphore(6)
+        async def provision_and_switch(uid):
+            async with semaphore:
+                await self.service.sync_user(uid)
+                link=await self.service.select_server(uid,"de")
+                self.assertIn("@de.example.com",link)
+        await asyncio.gather(*(provision_and_switch(uid) for uid in users))
+        for uid in users:
+            enabled=[r for r in await db.get_vpn_clients(uid) if r["enabled"]]
+            self.assertEqual([r["server_id"] for r in enabled],["de"])
+            self.assertEqual(await db.get_balance(uid),70000)
+        self.assertEqual(self.panels["primary"].add_count,12)
+        self.assertEqual(self.panels["de"].add_count,12)
+        self.assertFalse(any(client[1]["enable"] for client in self.panels["primary"].clients.values()))
+        self.assertEqual(await self.service.pending_users(),[])
+
     async def test_config_compatibility_and_distinct_panels(self):
         primary = self.servers["primary"].client.config
         with patch.dict(os.environ, {"XUI_EXTRA_SERVERS":"","XUI_PRIMARY_LABEL":"NL"}):
