@@ -1198,6 +1198,7 @@ async def admin_handler(message: Message):
         "/admin_referrals — сводка приглашений",
         "/admin_status — состояние сервиса",
         "/admin_finance — финансовая аналитика",
+        "/admin_stars — состояние платежей Stars",
         "/admin_security — безопасность",
         "/admin_audit — журнал действий",
         "/admin_preflight — готовность к запуску",
@@ -1419,6 +1420,22 @@ async def preflight_screen():
          InlineKeyboardButton(text="Безопасность",callback_data="owner:security")],
         [InlineKeyboardButton(text="Копии",callback_data="owner:backup")]])
     return "\n".join(lines),kb
+
+
+@dp.message(Command("paysupport"))
+async def pay_support_handler(message: Message):
+    await message.answer(tr("NORDKEY / Платёжная поддержка\n\nОнлайн-платежи пока недоступны. Поможем с вопросами по внутреннему балансу: @NordKeySupport. Не отправляй пароли или VPN-ключи.",
+                            "NORDKEY / Payment support\n\nOnline payments are not available. For internal balance questions, contact @NordKeySupport. Never send passwords or VPN keys."))
+
+
+@dp.message(Command("admin_stars"))
+async def admin_stars_status(message: Message):
+    if await require_owner(message):
+        await message.answer(section_title("Оплата Stars")+"\n\n"
+                             "Режим: отдельный тестовый бот.\n"
+                             "Рабочие онлайн-платежи: отключены.\n"
+                             "Тестовые XTR не связаны с балансами ₽ и текущими VPN-ключами.\n"
+                             "Инструкция: UPDATE_3.0.md. Реальные продажи — после юридической проверки и утверждения цен.")
 
 
 @dp.message(Command("admin_preflight"))
