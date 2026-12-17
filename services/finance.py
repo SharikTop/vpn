@@ -53,7 +53,7 @@ async def add_entry(owner_id, kind, amount, note, action_id):
         raise ValueError("Нет идентификатора операции.")
     async with db.db_connection() as conn:
         await conn.execute("BEGIN IMMEDIATE")
-        await conn.execute("""
+        inserted = await conn.execute("""
             INSERT INTO finance_entries(action_id,owner_id,kind,amount,note,created_at)
             VALUES(?,?,?,?,?,?) ON CONFLICT(action_id) DO NOTHING
         """, (action_id,owner_id,kind,amount,note,db.get_current_time()))
@@ -62,6 +62,8 @@ async def add_entry(owner_id, kind, amount, note, action_id):
         await cur.close()
         if (owner,saved_kind,saved_amount,saved_note) != (owner_id,kind,amount,note):
             raise ValueError("Повтор команды с другими данными. Отправь новую команду.")
+        if inserted.rowcount == 1:
+            await db.write_admin_audit(conn,owner_id,"finance_"+kind,str(entry_id),amount)
         await conn.commit()
         return entry_id
 
@@ -79,6 +81,7 @@ async def void_entry(owner_id, entry_id):
             return False
         await conn.execute("UPDATE finance_entries SET voided_at=?,voided_by=? WHERE id=?",
                            (db.get_current_time(),owner_id,entry_id))
+        await db.write_admin_audit(conn,owner_id,"finance_void",str(entry_id))
         await conn.commit()
         return True
 

@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from datetime import datetime, timezone
 from html import escape
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance
+from services import info, monitoring, finance, security
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -93,14 +93,30 @@ bot = Bot(
 
 dp = Dispatcher()
 # Ключ VPN и данные профиля допустимо показывать только в личном чате.
-dp.message.filter(F.chat.type == "private")
-dp.callback_query.filter(F.message.chat.type == "private")
+class PrivateIdentityMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        if not security.private_actor(event):
+            return None
+        return await handler(event,data)
+
+
+dp.message.outer_middleware(PrivateIdentityMiddleware())
+dp.callback_query.outer_middleware(PrivateIdentityMiddleware())
+dp.message.filter(security.private_actor)
+dp.callback_query.filter(security.private_actor)
 rate_limit = RateLimitMiddleware(lambda uid: is_owner(uid))
 dp.message.outer_middleware(rate_limit)
 dp.callback_query.outer_middleware(rate_limit)
 dp.message.middleware(UserLanguageMiddleware())
 dp.callback_query.middleware(UserLanguageMiddleware())
 vpn_service: VPNService | None = None
+
+
+@dp.errors()
+async def safe_update_error(event):
+    # Avoid dumping an Update, request URL or a Telegram method containing a key.
+    logger.error("Ошибка обработки Telegram: %s",type(event.exception).__name__)
+    return True
 
 
 # ==========================================
@@ -1127,8 +1143,7 @@ async def remove_legacy_keyboard(message: Message):
 # ==========================================
 
 def is_owner(telegram_id: int) -> bool:
-    raw = os.getenv("ADMIN_TELEGRAM_ID", "").strip()
-    return raw.isascii() and raw.isdecimal() and int(raw) > 0 and int(raw) == telegram_id
+    return security.is_owner(telegram_id)
 
 
 @dp.message(Command("myid"))
@@ -1143,10 +1158,7 @@ async def myid_handler(message: Message):
 
 @dp.message(Command("admin"))
 async def admin_handler(message: Message):
-    if message.chat.type != "private" or message.from_user is None:
-        return
-    if not is_owner(message.from_user.id):
-        await message.answer("Команда недоступна.")
+    if not await require_owner(message):
         return
     stats = await get_admin_stats()
     active = stats["active"]
@@ -1187,6 +1199,8 @@ async def admin_handler(message: Message):
         "/admin_referrals — сводка приглашений",
         "/admin_status — состояние сервиса",
         "/admin_finance — финансовая аналитика",
+        "/admin_security — безопасность",
+        "/admin_audit — журнал действий",
         "/admin_maintenance ON/OFF CONFIRM — режим техработ",
         "/admin_servers — серверы и состояние",
         "/admin_server ID ON/OFF CONFIRM — включить/отключить дополнительный сервер",
@@ -1200,12 +1214,13 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="Серверы", callback_data="owner:servers")],
         [InlineKeyboardButton(text="Состояние", callback_data="owner:status"),
          InlineKeyboardButton(text="Техработы", callback_data="owner:maintenance")],
-        [InlineKeyboardButton(text="Финансы", callback_data="owner:finance")],
+        [InlineKeyboardButton(text="Финансы", callback_data="owner:finance"),
+         InlineKeyboardButton(text="Безопасность", callback_data="owner:security")],
     ]))
 
 
 async def require_owner(message: Message) -> bool:
-    if message.chat.type != "private" or message.from_user is None:
+    if not security.private_actor(message):
         return False
     if not is_owner(message.from_user.id):
         await message.answer("Команда недоступна.")
@@ -1281,6 +1296,132 @@ def admin_number(value: str, maximum: int = 2**63 - 1) -> int | None:
         return None
     number = int(value)
     return number if 0 < number <= maximum else None
+
+
+AUDIT_LABELS = {
+    "test_credit":"Тестовое начисление", "test_debit":"Тестовое списание",
+    "extend":"Продление доступа", "revoke":"Отключение доступа",
+    "maintenance_on":"Включены техработы", "maintenance_off":"Выключены техработы",
+    "promo_create":"Создан промокод", "promo_disable":"Отключён промокод",
+    "server_on":"Сервер включён", "server_off":"Сервер отключён",
+    "broadcast_draft":"Черновик рассылки", "broadcast_queue":"Рассылка в очереди",
+    "finance_income":"Записано поступление", "finance_expense":"Записан расход",
+    "finance_void":"Отменена запись финансов", "sync_ok":"Синхронизация выполнена",
+    "sync_failed":"Синхронизация не выполнена", "backup_ok":"Резервная копия создана",
+    "backup_failed":"Ошибка копирования", "restore_check_ok":"Проверка восстановления пройдена",
+    "restore_check_failed":"Ошибка проверки восстановления",
+}
+
+
+async def audit_screen(page=1):
+    rows,total,page,pages=await security.audit_page(page)
+    lines=[section_title("Журнал действий"),f"Страница {page}/{pages} · записей: {total}",""]
+    for row_id,owner,action,target,value,created in rows:
+        details=[]
+        if target:
+            details.append(escape(target))
+        if value is not None:
+            if action in {"test_credit","test_debit","finance_income","finance_expense"}:
+                details.append(format_money(value))
+            elif action in {"extend","promo_create"}:
+                details.append(f"{value} дн.")
+            elif action=="broadcast_draft":
+                details.append(f"получателей: {value}")
+        lines += [f"<b>#{row_id} · {AUDIT_LABELS.get(action,'Действие')}</b>" +
+                  (" · "+ " · ".join(details) if details else ""),
+                  f"{escape(created)} · владелец <code>{owner}</code>"]
+    if not rows:
+        lines.append("Пока нет записей.")
+    lines.append("\nЖурнал действует с версии 2.6. Старые операции не реконструируются.")
+    nav=[]
+    if page>1:
+        nav.append(InlineKeyboardButton(text="‹ Назад",callback_data=f"owner:audit:{page-1}"))
+    if page<pages:
+        nav.append(InlineKeyboardButton(text="Далее ›",callback_data=f"owner:audit:{page+1}"))
+    kb=InlineKeyboardMarkup(inline_keyboard=([nav] if nav else [])+[
+        [InlineKeyboardButton(text="‹ Безопасность",callback_data="owner:security")]])
+    return "\n".join(lines),kb
+
+
+async def security_screen():
+    def perm_label(path,mode):
+        status=security.private_file_status(path,mode)
+        return "ограничены" if status is True else "требуют проверки" if status is False else "нет данных"
+    copies=security.backup_files(ops.db.DB_PATH.parent/"backups")
+    last=await security.last_restore_check()
+    _,total,_,_=await security.audit_page()
+    test_mode=os.getenv("ADMIN_TEST_CREDIT_ENABLED","false").strip().lower() in {"1","true","yes"}
+    http_panels=sum(server.client.config.panel_url.startswith("http:") for server in vpn_service.servers.values()) if vpn_service else None
+    lines=[section_title("Безопасность"),"",
+           "Доступ: только владелец, личный чат",
+           "Права папки БД: "+perm_label(ops.db.DATA_DIR,0o700),
+           "Права файла БД: "+perm_label(ops.db.DB_PATH,0o600),
+           f"Тестовые финансовые команды: {'включены' if test_mode else 'выключены'}",
+           "Панели через HTTP: "+(str(http_panels) if http_panels is not None else "нет данных"),
+           f"Журнал действий: {total} записей",
+           f"Резервные копии: {len(copies)}",
+           "Последняя проверка восстановления: "+(("пройдена" if last[0]=="restore_check_ok" else "ошибка")+" · "+escape(last[1]) if last else "ещё не проводилась"),
+           "", "Команды: /admin_backup и /admin_restore_check CONFIRM",
+           "<i>Копии локальные и не зашифрованы. Проверка не восстанавливает рабочую базу и не обращается к VPN. Журнал не защищён от изменения человеком с доступом к серверу.</i>"]
+    return "\n".join(lines),InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Журнал действий",callback_data="owner:audit:1")]])
+
+
+@dp.message(Command("admin_security"))
+async def admin_security_handler(message: Message):
+    if await require_owner(message):
+        text,kb=await security_screen()
+        await message.answer(text,reply_markup=kb)
+
+
+@dp.message(Command("admin_audit"))
+async def admin_audit_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    page=admin_number(args[1],1000000) if len(args)==2 else 1
+    if len(args)>2 or not page:
+        await message.answer("Формат: /admin_audit [страница].")
+        return
+    text,kb=await audit_screen(page)
+    await message.answer(text,reply_markup=kb)
+
+
+async def external_audit(message,action,target=""):
+    try:
+        await ops.db.record_admin_audit(message.from_user.id,action,target)
+    except Exception:
+        logger.warning("Внешнее действие завершилось, но журнал недоступен.")
+        await message.answer("⚠️ Запись в журнале не подтверждена. Проверь состояние операции.")
+
+
+@dp.message(Command("admin_restore_check"))
+async def admin_restore_check_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    if len(args)!=2 or args[1]!="CONFIRM":
+        await message.answer("Формат: /admin_restore_check CONFIRM. Только проверка отдельной копии, без изменения рабочей базы.")
+        return
+    try:
+        result=await ops.check_latest_backup()
+    except FileNotFoundError:
+        await message.answer("Копий пока нет. Сначала /admin_backup.")
+        return
+    except Exception:
+        await external_audit(message,"restore_check_failed")
+        await message.answer("❌ Копия не прошла проверку. Рабочая база не изменена. Создай свежую копию и повтори.")
+        return
+    await external_audit(message,"restore_check_ok")
+    counts=result["counts"]
+    lines=[section_title("Проверка восстановления"),"✓ Копия успешно восстановлена во временную SQLite.",
+           "Целостность, внешние ключи, базовая схема, количество записей и пробная запись проверены.",
+           f"Копия: <code>{escape(result['name'])}</code>",
+           f"Пользователи: {counts['users']} · подписки: {counts['subscriptions']} · операции: {counts['transactions']}"]
+    if result["missing"]:
+        lines.append("Копия старой схемы, отсутствуют таблицы: "+escape(", ".join(result["missing"]))+".")
+    lines.append("Временная база удалена. Рабочая база и VPN не изменены.")
+    await message.answer("\n".join(lines))
 
 
 def signed_money(amount):
@@ -1498,11 +1639,14 @@ async def admin_sync_handler(message: Message):
         # Не показываем владельцу VLESS-ключи других пользователей.
         await vpn_service.sync_user(uid)
     except XUIError:
+        await external_audit(message,"sync_failed",str(uid))
         await message.answer("Синхронизация пока не выполнена. Фоновая задача повторит попытку.")
     except Exception:
         logger.warning("Ошибка административной синхронизации.")
+        await external_audit(message,"sync_failed",str(uid))
         await message.answer("Временная ошибка синхронизации.")
     else:
+        await external_audit(message,"sync_ok",str(uid))
         await message.answer("Синхронизация завершена. Срок и баланс не изменены.")
 
 
@@ -1539,7 +1683,7 @@ async def admin_promo_handler(message: Message):
         await message.answer("Формат: /admin_promo CODE STANDARD ДНИ ЛИМИТ (или PREMIUM)")
         return
     try:
-        code = await create_promo(args[1], args[2], days, count)
+        code = await create_promo(args[1], args[2], days, count, owner_id=message.from_user.id)
     except ValueError as error:
         await message.answer(escape(str(error)))
         return
@@ -1568,7 +1712,7 @@ async def admin_promo_off_handler(message: Message):
         await message.answer("Формат: /admin_promo_off CODE")
         return
     try:
-        changed = await disable_promo(args[1])
+        changed = await disable_promo(args[1], owner_id=message.from_user.id)
     except ValueError as error:
         await message.answer(escape(str(error)))
         return
@@ -1617,11 +1761,21 @@ async def referral_admin_text():
 
 @dp.callback_query(F.data.startswith("owner:"))
 async def owner_menu_handler(callback: CallbackQuery):
-    if not is_owner(callback.from_user.id) or callback.message.chat.type != "private":
+    if not security.private_actor(callback) or not is_owner(callback.from_user.id):
         await callback.answer("Недоступно.", show_alert=True)
         return
     action = callback.data.split(":",1)[1]
     await callback.answer()
+    if action == "security":
+        text,kb=await security_screen()
+        await callback.message.answer(text,reply_markup=kb)
+        return
+    if action.startswith("audit:"):
+        page=admin_number(action.split(":",1)[1],1000000)
+        if page:
+            text,kb=await audit_screen(page)
+            await edit_screen(callback,text,kb)
+        return
     if action == "finance":
         text,kb=await finance_screen()
         await callback.message.answer(text,reply_markup=kb)
@@ -1657,10 +1811,10 @@ async def owner_menu_handler(callback: CallbackQuery):
     elif action == "referrals":
         text = await referral_admin_text()
     elif action == "backup":
-        files = sorted((ops.db.DB_PATH.parent / "backups").glob("nordkey-*.sqlite3"), reverse=True)
+        files = security.backup_files(ops.db.DB_PATH.parent / "backups")
         latest = escape(files[0].name) if files else "ещё нет"
         text = (section_title("Копии") + f"\n\nЛокальных копий: {len(files)}\nПоследняя: {latest}"
-                "\nЕжедневно, до 7 копий на диске бота.\n/admin_backup — создать сейчас.")
+                "\nЕжедневно, до 7 копий на диске бота.\n/admin_backup — создать сейчас.\n/admin_restore_check CONFIRM — проверить восстановление.")
     elif action == "status":
         text = await admin_status_text()
     elif action == "maintenance":
@@ -1789,8 +1943,10 @@ async def admin_backup_handler(message: Message):
     try:
         path = await ops.make_backup()
     except Exception:
+        await external_audit(message,"backup_failed")
         await message.answer("Ошибка резервного копирования. Проверь диск и логи.")
         return
+    await external_audit(message,"backup_ok")
     await message.answer(f"Локальная копия создана: <code>{escape(path.name)}</code>\n"
                          "Проверка SQLite пройдена. Копии содержат секретные данные; не отправляются в Telegram.")
 
@@ -1998,6 +2154,7 @@ async def check_xui_connection() -> None:
 async def main():
     global vpn_service
     logger.info("Запуск NordKey...")
+    os.umask(0o077)
     await init_db()
     extra_tasks = []
     worker = None
@@ -2015,8 +2172,7 @@ async def main():
                 await vpn_service.initialize()
                 worker = asyncio.create_task(vpn_service.worker())
                 extra_tasks.append(asyncio.create_task(vpn_service.health_worker()))
-                raw_owner = os.getenv("ADMIN_TELEGRAM_ID", "").strip()
-                owner_id = int(raw_owner) if raw_owner.isascii() and raw_owner.isdecimal() and len(raw_owner) <= 16 else 0
+                owner_id = security.configured_owner()
                 extra_tasks.append(asyncio.create_task(monitoring.notification_worker(bot, owner_id, set(servers))))
                 logger.info("Интеграция 3X-UI включена.")
             else:

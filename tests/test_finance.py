@@ -97,7 +97,7 @@ class FinanceTest(unittest.IsolatedAsyncioTestCase):
             import bot
             def msg(uid,text,mid=1):
                 return SimpleNamespace(from_user=SimpleNamespace(id=uid),
-                    chat=SimpleNamespace(type="private"),text=text,message_id=mid,answer=AsyncMock())
+                    chat=SimpleNamespace(type="private",id=uid),text=text,message_id=mid,answer=AsyncMock())
             outsider=msg(456,"/admin_expense 300 VPS CONFIRM")
             await bot.admin_finance_entry_handler(outsider)
             self.assertEqual((await finance.summary())["cash"],{})
@@ -120,10 +120,11 @@ class FinanceTest(unittest.IsolatedAsyncioTestCase):
             await bot.admin_finance_void_handler(msg(123,"/admin_finance_void 1 CONFIRM"))
             self.assertEqual((await finance.summary())["cash"],{})
             cb=SimpleNamespace(data="owner:finance",from_user=SimpleNamespace(id=456),
-                               message=SimpleNamespace(chat=SimpleNamespace(type="private"),answer=AsyncMock()),
+                               message=SimpleNamespace(chat=SimpleNamespace(type="private",id=456),answer=AsyncMock()),
                                answer=AsyncMock())
             await bot.owner_menu_handler(cb)
             cb.message.answer.assert_not_awaited()
             cb.from_user.id=123
+            cb.message.chat.id=123
             await bot.owner_menu_handler(cb)
             cb.message.answer.assert_awaited_once()

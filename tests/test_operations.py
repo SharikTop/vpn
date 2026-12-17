@@ -108,7 +108,7 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi","ADMIN_TELEGRAM_ID":"1"}):
             import bot
             msg = SimpleNamespace(text="/admin_revoke 123 CONFIRM",from_user=SimpleNamespace(id=2),
-                chat=SimpleNamespace(type="private"),answer=AsyncMock())
+                chat=SimpleNamespace(type="private",id=2),answer=AsyncMock())
             for fn in (bot.admin_access_handler,bot.admin_debit_handler,bot.admin_broadcast_handler,
                        bot.admin_broadcast_send_handler,bot.admin_backup_handler,bot.admin_find_handler):
                 await fn(msg)

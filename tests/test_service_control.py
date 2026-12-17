@@ -91,7 +91,7 @@ class ServiceControlTest(unittest.IsolatedAsyncioTestCase):
             import bot
             def msg(uid, text):
                 return SimpleNamespace(from_user=SimpleNamespace(id=uid),
-                                       chat=SimpleNamespace(type="private"),
+                                       chat=SimpleNamespace(type="private",id=uid),
                                        text=text,answer=AsyncMock())
             outsider = msg(456,"/admin_maintenance ON CONFIRM")
             await bot.admin_maintenance_handler(outsider)

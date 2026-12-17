@@ -61,11 +61,11 @@ def screen(section):
             "\n\n<i>Приватность без границ</i>\n\nNordKey — VPN-сервис на базе VLESS + REALITY. Управляй доступом, сроком и настройками подключения прямо в Telegram.\n\n"
             "<b>Возможности</b>\n• Пробный START: 30 дней, 10 ГБ, 1 IP.\n• Платные тарифы: безлимитный трафик, больше одновременных IP.\n"
             "• Выбор доступной локации согласно тарифу.\n• Подключение на Android, iOS, Windows и macOS.\n\n"
-            "<i>Платёжная система пока не подключена. Доступность серверов зависит от текущей конфигурации.</i>\n\nВерсия бота: <b>2.5</b>",
+            "<i>Платёжная система пока не подключена. Доступность серверов зависит от текущей конфигурации.</i>\n\nВерсия бота: <b>2.6</b>",
             "\n\n<i>Privacy without borders</i>\n\nNordKey is a VPN service based on VLESS + REALITY. Manage your access, expiry and connection settings right in Telegram.\n\n"
             "<b>Features</b>\n• START trial: 30 days, 10 GB, 1 IP.\n• Paid plans: unlimited traffic, more simultaneous IPs.\n"
             "• Choose available locations according to your plan.\n• Connect on Android, iOS, Windows and macOS.\n\n"
-            "<i>Online payments are not connected yet. Server availability depends on the current configuration.</i>\n\nBot version: <b>2.5</b>")
+            "<i>Online payments are not connected yet. Server availability depends on the current configuration.</i>\n\nBot version: <b>2.6</b>")
         kb=markup([button("Тарифы","Plans","tariff:list"),button("Помощь","Help","menu:help")],[support_button()])
     else:
         raise ValueError("Unknown screen")

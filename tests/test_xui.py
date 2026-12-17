@@ -226,11 +226,11 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
             import bot
         service, panel = await self.service()
         with patch.object(bot, "vpn_service", service):
-            message=SimpleNamespace(from_user=SimpleNamespace(id=123),answer=AsyncMock(),chat=SimpleNamespace(type="private"))
+            message=SimpleNamespace(from_user=SimpleNamespace(id=123),answer=AsyncMock(),chat=SimpleNamespace(type="private",id=123))
             await bot.menu_handler(message)
             self.assertIsInstance(message.answer.await_args_list[0].kwargs["reply_markup"],ReplyKeyboardRemove)
             callback=SimpleNamespace(data="tariff:select:START",from_user=SimpleNamespace(id=123),
-                answer=AsyncMock(),message=SimpleNamespace(chat=SimpleNamespace(type="private"),edit_text=AsyncMock()))
+                answer=AsyncMock(),message=SimpleNamespace(chat=SimpleNamespace(type="private",id=123),edit_text=AsyncMock()))
             await bot.tariff_select_handler(callback)
             keyboard=callback.message.edit_text.await_args.kwargs["reply_markup"]
             callback.data=keyboard.inline_keyboard[0][0].callback_data
@@ -299,12 +299,13 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["users"], 1)
         self.assertEqual(stats["active"], {"START": 1})
         message = SimpleNamespace(from_user=SimpleNamespace(id=123),
-                                  answer=AsyncMock(), chat=SimpleNamespace(type="private"))
+                                  answer=AsyncMock(), chat=SimpleNamespace(type="private",id=123))
         with patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"123"}):
             await bot.admin_handler(message)
             self.assertIn("Администрирование", message.answer.await_args.args[0])
             self.assertIn("START: 1", message.answer.await_args.args[0])
             message.from_user.id = 456
+            message.chat.id = 456
             await bot.admin_handler(message)
             self.assertEqual(message.answer.await_args.args[0], "Команда недоступна.")
             message.answer.reset_mock()
@@ -330,7 +331,7 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(users[0]["telegram_id"], 456)
         service = SimpleNamespace(sync_user=AsyncMock(return_value="vless://DO_NOT_SHOW"))
         message = SimpleNamespace(text="/admin_user 456", from_user=SimpleNamespace(id=123),
-                                  answer=AsyncMock(), chat=SimpleNamespace(type="private"))
+                                  answer=AsyncMock(), chat=SimpleNamespace(type="private",id=123))
         with patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"123"}), patch.object(bot, "vpn_service", service):
             await bot.admin_user_handler(message)
             self.assertIn("&lt;Test&gt;", message.answer.await_args.args[0])
@@ -340,6 +341,7 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
             service.sync_user.assert_awaited_once_with(456)
             self.assertNotIn("vless://", message.answer.await_args.args[0])
             message.from_user.id = 456
+            message.chat.id = 456
             await bot.admin_sync_handler(message)
             self.assertEqual(service.sync_user.await_count, 1)
             self.assertEqual(message.answer.await_args.args[0], "Команда недоступна.")
@@ -397,16 +399,18 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"}):
             import bot
         msg = SimpleNamespace(text="/admin_credit 123 300 CONFIRM",message_id=10,
-                 from_user=SimpleNamespace(id=123),chat=SimpleNamespace(type="private"),answer=AsyncMock())
+                 from_user=SimpleNamespace(id=123),chat=SimpleNamespace(type="private",id=123),answer=AsyncMock())
         before = await db.get_balance(123)
         with patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"123","ADMIN_TEST_CREDIT_ENABLED":"false"}):
             await bot.admin_credit_handler(msg)
         self.assertEqual(await db.get_balance(123), before)
         with patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"123","ADMIN_TEST_CREDIT_ENABLED":"true"}):
             msg.from_user.id = 456
+            msg.chat.id = 456
             await bot.admin_credit_handler(msg)
             self.assertEqual(await db.get_balance(123), before)
             msg.from_user.id = 123
+            msg.chat.id = 123
             msg.text = "/admin_credit 123 300"
             await bot.admin_credit_handler(msg)
             self.assertEqual(await db.get_balance(123), before)

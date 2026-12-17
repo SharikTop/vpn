@@ -46,6 +46,33 @@ class MaintenanceError(ValueError):
         super().__init__(MAINTENANCE_MESSAGE)
 
 
+# Only structured values: no messages, VPN links, credentials, promo codes,
+# broadcast bodies or financial notes. State-changing callers use their transaction.
+AUDIT_ACTIONS = frozenset({
+    "test_credit", "test_debit", "extend", "revoke", "maintenance_on", "maintenance_off",
+    "promo_create", "promo_disable", "server_on", "server_off",
+    "broadcast_draft", "broadcast_queue", "finance_income", "finance_expense", "finance_void",
+    "sync_ok", "sync_failed", "backup_ok", "backup_failed", "restore_check_ok", "restore_check_failed"
+})
+
+
+async def write_admin_audit(conn, owner_id, action, target="", value=None):
+    if (action not in AUDIT_ACTIONS or type(owner_id) is not int or owner_id <= 0
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{0,40}", target)
+            or (value is not None and type(value) is not int)):
+        raise ValueError("Недопустимая запись журнала.")
+    await conn.execute("""
+        INSERT INTO admin_audit(owner_id,action,target,value,created_at)
+        VALUES(?,?,?,?,?)
+    """, (owner_id,action,target,value,get_current_time()))
+
+
+async def record_admin_audit(owner_id, action, target="", value=None):
+    async with db_connection() as conn:
+        await write_admin_audit(conn,owner_id,action,target,value)
+        await conn.commit()
+
+
 async def maintenance_enabled(conn=None) -> bool:
     if conn is None:
         async with db_connection() as connection:
@@ -63,6 +90,7 @@ async def set_maintenance(owner_id: int, enabled: bool) -> bool:
                                (int(enabled), get_current_time(), owner_id))
             if enabled:
                 await conn.execute("UPDATE purchase_intents SET state='cancelled' WHERE state='pending'")
+            await write_admin_audit(conn, owner_id, "maintenance_on" if enabled else "maintenance_off")
         await conn.commit()
         return changed
 
@@ -135,10 +163,30 @@ async def init_db() -> None:
     пополнений и операций сохраняются.
     """
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Existing hosts/files are not moved. Private permissions are best effort:
+    # some managed volumes enforce their own mode and must not prevent startup.
+    try:
+        DATA_DIR.chmod(0o700)
+        if DB_PATH.exists():
+            DB_PATH.chmod(0o600)
+    except OSError:
+        logger.warning("Не удалось ограничить права папки/файла базы; проверь хостинг.")
 
     async with db_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS admin_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                value INTEGER,
+                created_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_time ON admin_audit(created_at)")
 
         # ----------------------------------
         # ПОЛЬЗОВАТЕЛИ
@@ -706,6 +754,10 @@ async def init_db() -> None:
     await init_operations()
     from services.finance import init_finance
     await init_finance()
+    try:
+        DB_PATH.chmod(0o600)
+    except OSError:
+        logger.warning("Права файла базы не удалось ограничить; проверь хостинг.")
     logger.info("База данных NordKey успешно инициализирована.")
 
 
@@ -2195,6 +2247,7 @@ async def admin_credit_test_balance(admin_id: int, telegram_id: int, amount: int
                 INSERT INTO transactions (telegram_id,transaction_type,amount,description,created_at)
                 VALUES (?, 'test_credit', ?, 'Тестовое начисление (не платёж)', ?)
             """, (telegram_id, amount, now))
+            await write_admin_audit(conn,admin_id,"test_credit",str(telegram_id),amount)
             await conn.commit()
             return True
         except Exception:
@@ -2202,7 +2255,7 @@ async def admin_credit_test_balance(admin_id: int, telegram_id: int, amount: int
             raise
 
 
-async def create_promo(code: str, tariff_code: str, days: int, max_uses: int) -> str:
+async def create_promo(code: str, tariff_code: str, days: int, max_uses: int, *, owner_id: int | None = None) -> str:
     code = normalize_promo_code(code)
     tariff_code = tariff_code.upper()
     if tariff_code not in PAID_TARIFF_CODES:
@@ -2216,6 +2269,8 @@ async def create_promo(code: str, tariff_code: str, days: int, max_uses: int) ->
         """, (code, tariff_code, days, max_uses, get_current_time()))
         if cur.rowcount != 1:
             raise ValueError("Такой промокод уже существует.")
+        if owner_id is not None:
+            await write_admin_audit(conn,owner_id,"promo_create",tariff_code,days)
         await conn.commit()
     return code
 
@@ -2230,10 +2285,12 @@ async def list_promos(limit: int = 20) -> list[dict]:
         return [dict(row) for row in await cur.fetchall()]
 
 
-async def disable_promo(code: str) -> bool:
+async def disable_promo(code: str, *, owner_id: int | None = None) -> bool:
     code = normalize_promo_code(code)
     async with db_connection() as conn:
         cur = await conn.execute("UPDATE promo_codes SET enabled=0 WHERE code=? AND enabled=1", (code,))
+        if cur.rowcount == 1 and owner_id is not None:
+            await write_admin_audit(conn,owner_id,"promo_disable")
         await conn.commit()
         return cur.rowcount == 1
 

@@ -193,12 +193,12 @@ class MultiServerTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi","ADMIN_TELEGRAM_ID":"999"}):
             import bot
             with patch.object(bot,"vpn_service",self.service):
-                msg=SimpleNamespace(from_user=SimpleNamespace(id=123),chat=SimpleNamespace(type="private"),
+                msg=SimpleNamespace(from_user=SimpleNamespace(id=123),chat=SimpleNamespace(type="private",id=123),
                                     text="/admin_server de OFF CONFIRM",answer=AsyncMock())
                 await bot.admin_server_handler(msg)
                 self.assertIn("de",await reg.enabled_servers())
                 cb=SimpleNamespace(from_user=SimpleNamespace(id=123),message=SimpleNamespace(
-                    chat=SimpleNamespace(type="private"),edit_text=AsyncMock()),
+                    chat=SimpleNamespace(type="private",id=123),edit_text=AsyncMock()),
                     data="server:confirm:de",answer=AsyncMock())
                 await bot.server_confirm_handler(cb)
                 self.assertNotIn("vless://",cb.message.edit_text.await_args.args[0])

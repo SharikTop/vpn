@@ -127,6 +127,7 @@ async def set_enabled(id_: str, enabled: bool, owner: int) -> None:
             await conn.execute("DELETE FROM vpn_server_preferences WHERE server_id=?", (id_,))
         await conn.execute("INSERT INTO vpn_server_audit(owner_id,server_id,enabled,created_at) VALUES(?,?,?,?)",
                            (owner, id_, int(enabled), db.get_current_time()))
+        await db.write_admin_audit(conn,owner,"server_on" if enabled else "server_off",id_)
         await conn.commit()
 
 

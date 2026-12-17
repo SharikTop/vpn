@@ -12,6 +12,7 @@ import aiosqlite
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 from database import db
+from services import security
 
 logger = logging.getLogger(__name__)
 AUDIENCES = {"ALL", "START", "STANDARD", "PREMIUM"}
@@ -169,6 +170,7 @@ async def change_access(owner, uid, days, action_id):
             await conn.execute("UPDATE subscriptions SET status='cancelled',updated_at=? WHERE id=?", (now, sub["id"]))
         await conn.execute("INSERT INTO owner_actions VALUES (?,?,?,?,?,?)",
                            (action_id, owner, uid, "extend" if days else "revoke", days, now))
+        await db.write_admin_audit(conn,owner,"extend" if days else "revoke",str(uid),days)
         await conn.commit()
         return end
 
@@ -189,6 +191,7 @@ async def draft_broadcast(owner, audience, body):
             """, (bid, db.get_current_time(), audience))
         cur = await conn.execute("SELECT COUNT(*) FROM broadcast_recipients WHERE broadcast_id=?", (bid,))
         count = (await cur.fetchone())[0]
+        await db.write_admin_audit(conn,owner,"broadcast_draft",bid,count)
         await conn.commit()
         return bid, count
 
@@ -198,6 +201,8 @@ async def confirm_broadcast(owner, bid):
         cur = await conn.execute("""
             UPDATE broadcasts SET state='queued' WHERE id=? AND owner_id=? AND state='draft' AND created_at>=?
         """, (bid, owner, cutoff))
+        if cur.rowcount == 1:
+            await db.write_admin_audit(conn,owner,"broadcast_queue",bid)
         await conn.commit()
         return cur.rowcount == 1
 
@@ -271,7 +276,7 @@ def backup_database(source: Path, folder: Path):
                     raise RuntimeError("Backup integrity check failed")
         target = folder / f"nordkey-{stamp}.sqlite3"
         os.replace(temp, target)
-        for old in sorted(folder.glob("nordkey-*.sqlite3"), reverse=True)[7:]:
+        for old in security.backup_files(folder)[7:]:
             old.unlink()
         return target
     finally:
@@ -284,11 +289,19 @@ async def make_backup():
     async with _backup_lock:
         return await asyncio.to_thread(backup_database, db.DB_PATH, db.DB_PATH.parent / "backups")
 
+async def check_latest_backup():
+    async with _backup_lock:
+        folder = db.DB_PATH.parent / "backups"
+        files = security.backup_files(folder)
+        if not files:
+            raise FileNotFoundError("Нет резервной копии.")
+        return await asyncio.to_thread(security.verify_backup,files[0],folder)
+
 async def backup_worker():
     while True:
         try:
             folder = db.DB_PATH.parent / "backups"
-            newest = max((p.stat().st_mtime for p in folder.glob("nordkey-*.sqlite3")), default=0)
+            newest = max((p.stat().st_mtime for p in security.backup_files(folder)), default=0)
             if datetime.now(timezone.utc).timestamp() - newest >= 86400:
                 await make_backup()
         except Exception:
@@ -314,5 +327,6 @@ async def debit_test_balance(owner, uid, amount, action_id):
             INSERT INTO transactions(telegram_id,transaction_type,amount,description,created_at)
             VALUES (?,'test_debit',?,'Тестовое административное списание',?)
         """, (uid,amount,now))
+        await db.write_admin_audit(conn,owner,"test_debit",str(uid),amount)
         await conn.commit()
         return True
