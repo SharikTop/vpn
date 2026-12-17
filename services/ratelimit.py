@@ -26,6 +26,9 @@ class RateLimitMiddleware(BaseMiddleware):
         self.blocked = 0
 
     async def __call__(self, handler, event, data):
+        # Financial service updates must never be dropped by user throttling.
+        if getattr(event,"successful_payment",None) or getattr(event,"refunded_payment",None):
+            return await handler(event,data)
         user = getattr(event, "from_user", None)
         if user is None:
             return await handler(event, data)

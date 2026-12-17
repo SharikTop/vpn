@@ -13,7 +13,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove, LabeledPrice
 
 from config import BOT_TOKEN
 
@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui, stars
+from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui, stars, stars_live
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -1199,6 +1199,8 @@ async def admin_handler(message: Message):
         "/admin_status — состояние сервиса",
         "/admin_finance — финансовая аналитика",
         "/admin_stars — состояние платежей Stars",
+        "/admin_stars_live — реальный пилот Stars (только владелец)",
+        "/admin_stars_reconcile — сверка операций Telegram",
         "/admin_stars_demo — закрытое демо Stars",
         "/admin_security — безопасность",
         "/admin_audit — журнал действий",
@@ -1415,7 +1417,7 @@ async def preflight_screen():
               "", "<b>До коммерческого запуска</b>",
               "⚠️ Утвердить документы и сведения об операторе",
               "Повторять реальные тесты VPN и проверку внешней копии после изменений.",
-              "⚠️ Платёжная система отключена",
+              ("⚠️ Публичные платежи отключены · пилот настроен" if stars_live.configured() else "⚠️ Платёжная система отключена"),
               "<i>Это техническая сводка, не автоматический допуск к продажам.</i>"]
     kb=InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Серверы",callback_data="owner:servers"),
@@ -1426,22 +1428,193 @@ async def preflight_screen():
 
 @dp.message(Command("paysupport"))
 async def pay_support_handler(message: Message):
-    await message.answer(tr("NORDKEY / Платёжная поддержка\n\nОнлайн-платежи пока недоступны. Поможем с вопросами по внутреннему балансу: @NordKeySupport. Не отправляй пароли или VPN-ключи.",
-                            "NORDKEY / Payment support\n\nOnline payments are not available. For internal balance questions, contact @NordKeySupport. Never send passwords or VPN keys."))
+    await message.answer(tr("NORDKEY / Платёжная поддержка\n\nПо вопросам платежей, возвратов и внутреннего баланса: @NordKeySupport. Укажи ID операции из /stars_payments, если он есть. Не отправляй пароли или VPN-ключи.",
+                            "NORDKEY / Payment support\n\nFor payments, refunds and internal balance, contact @NordKeySupport. Include the operation ID from /stars_payments if available. Never send passwords or VPN keys."))
 
 
 @dp.message(Command("admin_stars"))
 async def admin_stars_status(message: Message):
     if await require_owner(message):
         await message.answer(section_title("Оплата Stars")+"\n\n"
-                             "Режим: закрытая демонстрация для владельца.\n"
-                             "Рабочие онлайн-платежи: отключены.\n"
+                             "Режим: закрытая демонстрация и реальный пилот для владельца.\n"
+                             "Публичные онлайн-платежи: отключены.\n"
+                             +("Пилот: включён в конфигурации.\n" if stars_live.configured() else "Рабочие онлайн-платежи: отключены.\n")+
                              "Демо-XTR не связаны с балансами ₽ и текущими VPN-ключами.\n"
                              "Согласованный прайс (30 дней):\n"
                              f"STANDARD — <b>{stars.STARS_PRICES['STANDARD']} ⭐</b>\n"
                              f"PREMIUM — <b>{stars.STARS_PRICES['PREMIUM']} ⭐</b>\n\n"
                              "Отдельный тестовый бот сохранён. Реальные продажи — после проверки условий и платёжного протокола.",
-                             reply_markup=stars_demo_ui.kb([stars_demo_ui.btn("Открыть демо ⭐","home")]))
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                 [stars_demo_ui.btn("Открыть демо ⭐","home")],
+                                 [InlineKeyboardButton(text="Реальный пилот Stars",callback_data="owner:sl:home")]]))
+
+
+LIVE_STATES={"granted":"Подписка оплачена","needs_refund":"Нужен возврат",
+             "refund_pending":"Возврат ожидает сверки","refunded":"Возвращено",
+             "refunded_review":"Возвращено; требуется сверка доступа"}
+
+
+async def stars_pilot_screen(uid):
+    reason=await stars_live.pilot_reason(uid,vpn_service)
+    lines=[section_title("Stars · Реальный пилот"),"",
+           "<b>Внимание: настоящие Stars.</b> Не демонстрация.",
+           "Публичные покупки закрыты. Один платёж — 30 дней, без автопродления.",
+           f"STANDARD — <b>{stars.STARS_PRICES['STANDARD']} ⭐</b>",
+           f"PREMIUM — <b>{stars.STARS_PRICES['PREMIUM']} ⭐</b>","",
+           ("⚠️ "+escape(reason)) if reason else "✓ Пилот готов к выставлению счёта."]
+    totals=await stars_live.totals()
+    if totals:
+        lines += ["","<b>Реальные операции (XTR, не рубли)</b>"]
+        for state,count,amount in totals:
+            lines.append(f"{LIVE_STATES.get(state,state)}: {count} · {amount} XTR")
+    lines += ["","История: /stars_payments","Сверка: /admin_stars_reconcile",
+              "Возврат: /admin_stars_refund ID CONFIRM"]
+    buttons=[]
+    if not reason:
+        buttons += [[InlineKeyboardButton(text=f"Реальный счёт · {code} · {price} ⭐",callback_data=f"owner:sl:plan:{code}")] for code,price in stars.STARS_PRICES.items()]
+    buttons += [[InlineKeyboardButton(text="Обновить",callback_data="owner:sl:home")]]
+    return "\n".join(lines),InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@dp.message(Command("admin_stars_live"))
+async def admin_stars_live_handler(message: Message):
+    if await require_owner(message):
+        text,kb=await stars_pilot_screen(message.from_user.id)
+        await message.answer(text,reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("owner:sl:"))
+async def stars_live_callback(callback: CallbackQuery):
+    if not security.private_actor(callback) or not is_owner(callback.from_user.id):
+        await callback.answer("Недоступно.",show_alert=True)
+        return
+    uid=callback.from_user.id
+    action=callback.data[len("owner:sl:"):]
+    if action=="home":
+        text,kb=await stars_pilot_screen(uid)
+        await callback.answer()
+        await edit_screen(callback,text,kb)
+        return
+    if not action.startswith("plan:") or action[5:] not in stars.STARS_PRICES:
+        await callback.answer("Недоступный тариф.",show_alert=True)
+        return
+    reason=await stars_live.pilot_reason(uid,vpn_service)
+    if reason:
+        await callback.answer(reason,show_alert=True)
+        return
+    code=action[5:]
+    try:
+        # Verify the desired panel, not just primary (future extra servers).
+        server=await vpn_service.desired(uid,code)
+        status=vpn_service.health.get(server.id)
+        if not status or not status.ok or status.xray_state in {"stop","error"} or not 0 <= (datetime.now(timezone.utc)-status.checked_at).total_seconds() <= 600 or code not in server.client.config.inbounds:
+            raise ValueError("Нет свежей успешной проверки выбранной панели.")
+        payload,price=await stars_live.create(uid,code)
+    except ValueError as exc:
+        await callback.answer(str(exc),show_alert=True)
+        return
+    except Exception:
+        await callback.answer("Не удалось создать счёт.",show_alert=True)
+        return
+    await callback.answer()
+    try:
+        await bot.send_invoice(chat_id=uid,title=f"NordKey {code} · 30 дней",
+            description="Реальная оплата Telegram Stars. Одноразовый доступ на 30 дней, без автопродления. Поддержка: @NordKeySupport.",
+            payload=payload,currency="XTR",prices=[LabeledPrice(label=f"{code} · 30 дней",amount=price)],
+            provider_token="",start_parameter="nordkey-stars-pilot")
+    except Exception:
+        logger.warning("Отправка реального счёта Stars не подтверждена.")
+        await callback.message.answer("Не удалось подтвердить отправку счёта. Если счёт появился, не оплачивай его повторно. Проверь историю.")
+
+
+@dp.pre_checkout_query()
+async def stars_pre_checkout(query):
+    ok=False
+    try:
+        if not await stars_live.pilot_reason(query.from_user.id,vpn_service):
+            ok=await stars_live.approve(query.from_user.id,query.invoice_payload,query.total_amount,query.currency,query.id)
+    except Exception:
+        logger.warning("Проверка Stars не пройдена.")
+    if ok:
+        await query.answer(ok=True)
+    else:
+        await query.answer(ok=False,error_message="Оплата недоступна, счёт устарел или изменился. Открой новый счёт.")
+
+
+@dp.message(F.successful_payment)
+async def stars_successful_payment(message: Message):
+    p=message.successful_payment
+    if p.currency!="XTR":
+        return
+    uid=message.from_user.id
+    # Never require enabled flag now: an approved charge may settle after pause.
+    try:
+        result=await stars_live.receive(uid,p.invoice_payload,p.total_amount,p.currency,p.telegram_payment_charge_id,
+                                  bool(getattr(p,"is_recurring",False)))
+    except Exception:
+        logger.error("Подтверждённый платёж Stars не сохранён; требуется сверка.")
+        await message.answer("Результат не подтверждён внутренним учётом. Не плати повторно. /paysupport")
+        return
+    if result["state"]=="granted":
+        await message.answer(section_title("Оплата Stars")+"\n\n"
+            +("✓ Платёж уже учтён." if result["duplicate"] else "✓ Платёж получен, подписка оформлена.")
+            +f"\nСумма: {p.total_amount} XTR\nДо: {format_subscription_date(result['end'])}\nID: <code>{result['id']}</code>"
+            +"\n\nПолучить или обновить VPN-ключ можно по кнопке. /paysupport",
+            reply_markup=vpn_key_keyboard())
+    else:
+        await message.answer(f"Платёж {p.total_amount} XTR записан: {LIVE_STATES.get(result['state'],result['state'])}.\n"
+                             f"ID: <code>{result['id']}</code>\nНе оплачивай повторно. /paysupport")
+
+
+@dp.message(F.refunded_payment)
+async def stars_refunded_payment(message: Message):
+    p=message.refunded_payment
+    if p.currency!="XTR":
+        return
+    status=await stars.finish_refund(message.from_user.id,p.telegram_payment_charge_id,p.total_amount,p.invoice_payload)
+    if status:
+        await message.answer(f"Возврат {p.total_amount} XTR: {LIVE_STATES.get(status,status)}. /paysupport")
+
+
+@dp.message(Command("stars_payments"))
+async def stars_payment_history(message: Message):
+    rows=await stars_live.history(message.from_user.id)
+    lines=[section_title(tr("Платежи Stars","Stars payments")),""]
+    for receipt,amount,state,created,end in rows:
+        lines += [f"{amount} XTR · {escape(LIVE_STATES.get(state,state))}",
+                  f"<code>{receipt}</code> · {escape(created[:10])}",""]
+    if not rows:
+        lines.append(tr("Реальных платежей нет.","No real payments."))
+    await message.answer("\n".join(lines)+"\n/paysupport")
+
+
+@dp.message(Command("admin_stars_reconcile"))
+async def admin_stars_reconcile(message: Message):
+    if not await require_owner(message):
+        return
+    await message.answer("Сверяю реальные операции Telegram Stars...")
+    complete,issues=await stars_live.reconcile(bot)
+    await message.answer(f"Сверка: {'завершена' if complete else 'неполная'}; требуют проверки: {issues}.\n/admin_stars_live")
+
+
+@dp.message(Command("admin_stars_refund"))
+async def admin_stars_refund(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    if len(args)!=3 or len(args[1])!=32 or any(ch not in "0123456789abcdef" for ch in args[1]) or args[2]!="CONFIRM":
+        await message.answer("Формат: /admin_stars_refund ID_ИЗ_STARS_PAYMENTS CONFIRM. Это настоящий полный возврат.")
+        return
+    try:
+        uid,status=await stars_live.refund(bot,args[1])
+    except ValueError as exc:
+        await message.answer(escape(str(exc)))
+        return
+    except Exception:
+        await message.answer("Результат возврата неизвестен. Не повторяй запрос; выполни /admin_stars_reconcile.")
+        return
+    await message.answer(f"Статус возврата: {LIVE_STATES.get(status,status)}. Сверка: /admin_stars_reconcile.")
+    # Existing VPN worker reconciles absolute subscription expiry after refund.
 
 
 _stars_demo_lock=asyncio.Lock()
@@ -2439,6 +2612,7 @@ async def main():
     logger.info("Запуск NordKey...")
     os.umask(0o077)
     await init_db()
+    await stars_live.init()
     extra_tasks = []
     worker = None
     notices_task = None
@@ -2466,6 +2640,7 @@ async def main():
         referral_task = asyncio.create_task(referral_notice_worker(bot))
         logger.info("Реферальные уведомления NordKey включены.")
         extra_tasks.append(asyncio.create_task(ops.backup_worker()))
+        extra_tasks.append(asyncio.create_task(stars_live.worker(bot)))
         extra_tasks.append(asyncio.create_task(ops.broadcast_worker(bot)))
         if vpn_service is not None:
             extra_tasks.append(asyncio.create_task(ops.traffic_worker(vpn_service, bot, notices_task is not None)))

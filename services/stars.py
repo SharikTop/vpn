@@ -14,6 +14,7 @@ from database import db
 # Production checkout remains disabled.
 STARS_PRICES = MappingProxyType({"STANDARD": 200, "PREMIUM": 1000})
 PAYLOAD_PREFIX = "nk_stars_test_"
+LIVE_PREFIX = "nk_stars_live_"
 
 
 async def init(*, connect=None):
@@ -65,13 +66,13 @@ async def _one(c, sql, args=()):
         return await cur.fetchone()
 
 
-def decode(payload):
-    if isinstance(payload,str) and re.fullmatch(PAYLOAD_PREFIX+r"[0-9a-f]{32}",payload):
-        return payload[len(PAYLOAD_PREFIX):]
+def decode(payload, prefix=PAYLOAD_PREFIX):
+    if isinstance(payload,str) and re.fullmatch(re.escape(prefix)+r"[0-9a-f]{32}",payload):
+        return payload[len(prefix):]
     return None
 
 
-async def create_order(uid, plan, *, connect=None):
+async def create_order(uid, plan, *, connect=None, prefix=PAYLOAD_PREFIX):
     if plan not in STARS_PRICES:
         raise ValueError("Недоступный тестовый тариф.")
     now=db.get_current_time()
@@ -94,11 +95,11 @@ async def create_order(uid, plan, *, connect=None):
         expires=(datetime.fromisoformat(now)+timedelta(minutes=10)).isoformat(timespec="seconds")
         await c.execute("INSERT INTO stars_orders VALUES (?,?,?,?,?,'pending',?,NULL)",(token,uid,plan,price,encoded,expires))
         await c.commit()
-    return PAYLOAD_PREFIX+token,price
+    return prefix+token,price
 
 
-async def approve(uid,payload,amount,currency,checkout_id, *, connect=None):
-    token=decode(payload)
+async def approve(uid,payload,amount,currency,checkout_id, *, connect=None, prefix=PAYLOAD_PREFIX):
+    token=decode(payload,prefix)
     if not token or currency!="XTR" or type(amount) is not int or amount<=0 or not checkout_id:
         return False
     now=db.get_current_time()
@@ -127,12 +128,12 @@ async def approve(uid,payload,amount,currency,checkout_id, *, connect=None):
         return True
 
 
-async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect=None):
+async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect=None, prefix=PAYLOAD_PREFIX, allow_grant=True):
     """Call only for an authenticated Telegram successful_payment update."""
     if type(amount) is not int or amount<=0 or currency!="XTR" or not isinstance(charge,str) or not charge or len(charge)>512:
         raise ValueError("Unexpected payment")
     now=db.get_current_time()
-    token=decode(payload)
+    token=decode(payload,prefix)
     async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
         c.row_factory=None
@@ -144,7 +145,7 @@ async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect
         row=await _one(c,"SELECT telegram_id,tariff_code,amount,quote,state,expires_at FROM stars_orders WHERE token=?",(token,))
         quote=None
         blocked=await _one(c,"SELECT 1 FROM stars_payments WHERE telegram_id=? AND state IN ('needs_refund','refund_pending','refunded_review')",(uid,))
-        if not blocked and row and row[0]==uid and row[2]==amount and row[4]=="approved" and row[5]>now and not recurring and not await db.maintenance_enabled(c):
+        if allow_grant and not blocked and row and row[0]==uid and row[2]==amount and row[4]=="approved" and row[5]>now and not recurring and not await db.maintenance_enabled(c):
             try:
                 candidate=await db._purchase_quote(c,uid,row[1],now)
                 if db._encode_quote(candidate)==row[3] and STARS_PRICES.get(row[1])==amount:
@@ -198,13 +199,20 @@ async def totals(*, connect=None):
             return await cur.fetchall()
 
 
-async def begin_refund(uid, receipt, *, connect=None):
+async def begin_refund(uid, receipt, *, connect=None, strict_latest=False):
     """Reserve refund before external call. Ambiguous results are NOT retried automatically."""
     async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
-        row=await _one(c,"SELECT charge,state FROM stars_payments WHERE id=? AND telegram_id=?",(receipt,uid))
+        row=await _one(c,"SELECT charge,state,subscription_id,period_id,period_start,period_end FROM stars_payments WHERE id=? AND telegram_id=?",(receipt,uid))
         if not row or row[1] not in ("granted","needs_refund"):
             raise ValueError("Возврат недоступен или уже начат.")
+        if strict_latest and row[1]=="granted":
+            current=await _one(c,"SELECT expires_at,status FROM subscriptions WHERE id=? AND telegram_id=?",(row[2],uid))
+            matched=await _one(c,"SELECT 1 FROM subscription_periods WHERE id=? AND subscription_id=? AND starts_at=? AND ends_at=?",(row[3],row[2],row[4],row[5]))
+            if not current or current[0]!=row[5] or not matched:
+                raise ValueError("Есть другие периоды или изменения подписки. Нужна ручная сверка до возврата.")
+        if strict_latest and await _one(c,"SELECT 1 FROM stars_orders WHERE telegram_id=? AND state='approved'",(uid,)):
+            raise ValueError("Сначала дождись результата текущего счёта.")
         await c.execute("UPDATE stars_payments SET state='refund_pending' WHERE id=?",(receipt,))
         await c.commit()
         return row[0]

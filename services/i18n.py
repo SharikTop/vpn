@@ -20,7 +20,8 @@ def safe_error(error: Exception, fallback: str) -> str:
 class UserLanguageMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = getattr(event, "from_user", None)
-        code = await db.get_user_language(user.id) if user else "ru"
+        financial = getattr(event,"successful_payment",None) or getattr(event,"refunded_payment",None)
+        code = await db.get_user_language(user.id) if user and not financial else "ru"
         # Owner commands/inline admin stay in Russian, regardless of UI language.
         command = (getattr(event, "text", None) or "").split(maxsplit=1)
         if (command and command[0].startswith("/admin")) or (getattr(event, "data", None) or "").startswith("owner:"):

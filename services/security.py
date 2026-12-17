@@ -101,7 +101,7 @@ def verify_backup(source: Path, folder: Path):
                     if name not in tables or not required <= {r[1] for r in dst.execute(f"PRAGMA table_info({name})")}:
                         raise RuntimeError("incomplete schema")
                 counts = {}
-                for name in CORE_TABLES.keys() | (OPTIONAL_TABLES & tables):
+                for name in CORE_TABLES.keys() | ((OPTIONAL_TABLES | {"stars_orders","stars_payments","stars_live_check"}) & tables):
                     before = src.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
                     copied = dst.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
                     if before != copied:
