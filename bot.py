@@ -1,5 +1,6 @@
 
 import asyncio
+from contextlib import suppress
 import logging
 import math
 from datetime import datetime, timezone
@@ -10,7 +11,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
 
 from config import BOT_TOKEN
 
@@ -28,7 +29,11 @@ from database.db import (
     has_used_start,
     StartAlreadyUsedError,
     PAID_TARIFF_CODES,
+    get_vpn_clients,
 )
+
+from services.xui import XUIConfig, XUIClient, XUIError
+from services.vpn import VPNService
 
 from keyboards.inline import (
     balance_keyboard,
@@ -64,6 +69,10 @@ bot = Bot(
 )
 
 dp = Dispatcher()
+# Ключ VPN и данные профиля допустимо показывать только в личном чате.
+dp.message.filter(F.chat.type == "private")
+dp.callback_query.filter(F.message.chat.type == "private")
+vpn_service: VPNService | None = None
 
 
 # ==========================================
@@ -188,6 +197,7 @@ def subscription_keyboard(tariff_code: str | None = None) -> InlineKeyboardMarku
     action = "Улучшить тариф" if tariff_code == "START" else "Продлить подписку"
     target = f"tariff:select:{tariff_code}" if tariff_code in PAID_TARIFF_CODES else "tariff:list"
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔑 Получить VPN-ключ", callback_data="vpn:key")],
         [InlineKeyboardButton(text=action, callback_data=target)],
         [
             InlineKeyboardButton(text="Устройства", callback_data="subscription:devices"),
@@ -222,7 +232,17 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
 
     traffic_used = subscription.get("traffic_used_bytes") or 0
     traffic_limit = subscription.get("period_traffic_limit")
-    if subscription.get("period_id") is None:
+    traffic_title = "Трафик за период"
+    if vpn_service is not None:
+        target = vpn_service.client.config.inbounds.get(subscription["tariff_code"])
+        remote = next((row for row in await get_vpn_clients(telegram_id)
+                       if row["inbound_id"] == target and row["enabled"]), None)
+        traffic_used = remote.get("traffic_used_bytes") if remote else None
+        traffic_limit = subscription.get("traffic_limit_bytes")
+        traffic_title = "Трафик VPN-ключа"
+    if traffic_used is None:
+        traffic_text = "Ожидает синхронизации с VPN-сервером"
+    elif subscription.get("period_id") is None:
         traffic_text = "Данные текущего периода недоступны"
     elif traffic_limit is None:
         traffic_text = f"<b>Безлимит</b>\nИспользовано {format_data_size(traffic_used)}"
@@ -243,8 +263,12 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
         f"Начало  {started_at}\n"
         f"До  <b>{expires_at}</b>"
         "</blockquote>\n\n"
-        f"<b>Трафик за период</b>\n{traffic_text}\n\n"
-        f"<b>Устройства</b>\n{len(devices)} из {subscription['device_limit']}"
+        f"<b>{traffic_title}</b>\n{traffic_text}\n\n"
+        + (
+            f"<b>Одновременные IP</b>\nДо {subscription['device_limit']}"
+            if vpn_service is not None else
+            f"<b>Устройства</b>\n{len(devices)} из {subscription['device_limit']}"
+        )
     )
 
 
@@ -370,18 +394,19 @@ async def start_handler(message: Message):
         username=username,
         first_name=first_name
     )
-    await message.answer(
-        await get_home_text(telegram_id),
-        reply_markup=main_inline_keyboard()
-    )
+    await show_home(message, telegram_id)
+
+
+async def show_home(message: Message, telegram_id: int) -> None:
+    # Telegram требует отдельного сообщения для ReplyKeyboardRemove:
+    # нельзя одновременно удалить ReplyKeyboard и приложить inline-кнопки.
+    await message.answer("Меню NordKey", reply_markup=ReplyKeyboardRemove())
+    await message.answer(await get_home_text(telegram_id), reply_markup=main_inline_keyboard())
 
 
 @dp.message(Command("menu"))
 async def menu_handler(message: Message):
-    await message.answer(
-        await get_home_text(message.from_user.id),
-        reply_markup=main_inline_keyboard()
-    )
+    await show_home(message, message.from_user.id)
 
 
 @dp.callback_query(F.data == "menu:home")
@@ -402,12 +427,6 @@ async def tariff_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
         return section_title("Тарифы") + "\n\nНет доступных тарифов.", home_keyboard()
     used_start = await has_used_start(telegram_id)
     return get_tariffs_text(tariffs, used_start), tariffs_keyboard(tariffs, used_start)
-
-
-@dp.message(F.text == "🛒 Купить VPN")
-async def buy_vpn_handler(message: Message):
-    text, keyboard = await tariff_screen(message.from_user.id)
-    await message.answer(text, reply_markup=keyboard)
 
 
 @dp.callback_query(F.data == "tariff:list")
@@ -506,18 +525,68 @@ async def tariff_purchase_handler(callback: CallbackQuery):
 
     expires_text = format_subscription_date(purchase["expires_at"])
     tariff_name = escape(purchase["tariff_name"])
+    await callback.answer("Подписка оформлена!")
     await edit_screen(
         callback,
         section_title("Подписка") + "\n\n"
         "✓ <b>Подписка оформлена</b>\n\n"
         f"<blockquote><b>{tariff_name}</b>\n"
-        f"Действует до  <b>{escape(expires_text)}</b></blockquote>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Моя подписка", callback_data="subscription:refresh")],
-            [menu_button()],
-        ])
+        f"Действует до  <b>{escape(expires_text)}</b></blockquote>\n\n"
+        + ("Готовим VPN-ключ…" if vpn_service else "Выдача ключей пока не настроена."),
+        reply_markup=vpn_key_keyboard()
     )
-    await callback.answer("Подписка оформлена!")
+    if vpn_service:
+        await show_vpn_key(callback)
+
+
+def vpn_key_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔑 Получить VPN-ключ", callback_data="vpn:key")],
+        [InlineKeyboardButton(text="‹ К подписке", callback_data="subscription:refresh")],
+        [menu_button()],
+    ])
+
+
+async def show_vpn_key(callback: CallbackQuery) -> None:
+    telegram_id = callback.from_user.id
+    # Дополнительная проверка в месте выдачи секрета (поверх фильтров Dispatcher).
+    if callback.message.chat.type != "private":
+        return
+    if vpn_service is None:
+        text = section_title("VPN-ключ") + "\n\nВыдача ключей ещё не настроена."
+    else:
+        try:
+            link = await vpn_service.sync_user(telegram_id)
+        except XUIError:
+            text = (
+                section_title("VPN-ключ") + "\n\n"
+                "Ключ пока не готов: VPN-сервер временно недоступен "
+                "или ожидает настройки.\n\n"
+                "Если подписка уже оформлена, повторная попытка бесплатна."
+            )
+        except Exception:
+            logger.error("Ошибка подготовки ключа VPN.")
+            text = section_title("VPN-ключ") + "\n\nНе удалось подготовить ключ. Повтори попытку позже."
+        else:
+            if link is None:
+                text = section_title("VPN-ключ") + "\n\nАктивной подписки нет."
+            else:
+                text = (
+                    section_title("VPN-ключ") + "\n\n"
+                    "✓ <b>Ключ готов</b>\n\n"
+                    f"<code>{escape(link)}</code>\n\n"
+                    "Нажми на ключ, чтобы скопировать его, и импортируй "
+                    "в приложение с поддержкой VLESS + REALITY.\n"
+                    "<i>Не передавай ключ другим пользователям.</i>"
+                )
+    await edit_screen(callback, text, vpn_key_keyboard())
+
+
+@dp.callback_query(F.data == "vpn:key")
+async def vpn_key_handler(callback: CallbackQuery):
+    await callback.answer()
+    await show_vpn_key(callback)
+
 
 # ==========================================
 # КНОПКА: МОЯ ПОДПИСКА
@@ -533,17 +602,16 @@ async def subscription_screen(telegram_id: int) -> tuple[str, InlineKeyboardMark
     return text, keyboard
 
 
-@dp.message(F.text == "📦 Моя подписка")
-async def my_subscription_handler(message: Message):
-    text, keyboard = await subscription_screen(message.from_user.id)
-    await message.answer(text, reply_markup=keyboard)
-
-
 @dp.callback_query(F.data == "subscription:refresh")
 async def subscription_refresh_handler(callback: CallbackQuery):
+    await callback.answer()
+    if vpn_service is not None:
+        try:
+            await vpn_service.sync_user(callback.from_user.id)
+        except XUIError:
+            pass
     text, keyboard = await subscription_screen(callback.from_user.id)
     await edit_screen(callback, text, keyboard)
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "subscription:devices")
@@ -552,6 +620,19 @@ async def devices_handler(callback: CallbackQuery):
     subscription = await get_active_subscription(uid)
     if subscription is None:
         await callback.answer("Нет активной подписки.", show_alert=True)
+        return
+    if vpn_service is not None:
+        text = (
+            section_title("Подключения") + "\n\n"
+            f"До <b>{subscription['device_limit']}</b> одновременных IP-адресов.\n"
+            "Один ключ можно импортировать на свои устройства. "
+            "Ограничение IP не является точным подсчётом физических устройств."
+        )
+        await edit_screen(callback, text, InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="‹ К подписке", callback_data="subscription:refresh")],
+            [menu_button()],
+        ]))
+        await callback.answer()
         return
     devices = await get_subscription_devices(uid)
     lines = [
@@ -579,27 +660,6 @@ async def devices_handler(callback: CallbackQuery):
 # ==========================================
 # КНОПКА: ПРОФИЛЬ
 # ==========================================
-
-@dp.message(F.text == "👤 Профиль")
-async def profile_handler(message: Message):
-    """Показывает профиль с кнопками управления балансом."""
-
-    profile_text = await get_profile_text(
-        message.from_user.id
-    )
-
-    if profile_text is None:
-        await message.answer(
-            "❌ Пользователь не найден.\n"
-            "Пожалуйста, отправь команду /start."
-        )
-        return
-
-    await message.answer(
-        profile_text,
-        reply_markup=balance_keyboard()
-    )
-
 
 # ==========================================
 # БАЛАНС: ОБНОВЛЕНИЕ И ВОЗВРАТ
@@ -797,25 +857,14 @@ async def info_handler(callback: CallbackQuery):
     await callback.answer()
 
 
-# Старые reply-кнопки остаются рабочими после обновления.
-@dp.message(F.text == "❓ Помощь")
-async def help_handler(message: Message):
-    await message.answer(INFO_TEXTS["help"], reply_markup=home_keyboard())
-
-
-@dp.message(F.text == "🎧 Поддержка")
-async def support_handler(message: Message):
-    await message.answer(INFO_TEXTS["support"], reply_markup=home_keyboard())
-
-
-@dp.message(F.text == "🌐 Сменить язык")
-async def language_handler(message: Message):
-    await message.answer(INFO_TEXTS["language"], reply_markup=home_keyboard())
-
-
-@dp.message(F.text == "ℹ️ О нас")
-async def about_handler(message: Message):
-    await message.answer(INFO_TEXTS["about"], reply_markup=home_keyboard())
+# Удаляем устаревшую клавиатуру даже у тех, кто нажал старую кнопку
+# до выполнения /start или /menu. Старые разделы больше не открываются.
+@dp.message(F.text.in_({
+    "🛒 Купить VPN", "👤 Профиль", "❓ Помощь", "🎧 Поддержка",
+    "🌐 Сменить язык", "ℹ️ О нас", "📦 Моя подписка",
+}))
+async def remove_legacy_keyboard(message: Message):
+    await show_home(message, message.from_user.id)
 
 
 # ==========================================
@@ -823,17 +872,27 @@ async def about_handler(message: Message):
 # ==========================================
 
 async def main():
-
+    global vpn_service
     logger.info("Запуск NordKey...")
-
     await init_db()
-
-    logger.info("База данных подключена.")
-
+    worker = None
     try:
+        config = XUIConfig.from_env()
+        if config is not None:
+            vpn_service = VPNService(XUIClient(config))
+            worker = asyncio.create_task(vpn_service.worker())
+            logger.info("Интеграция 3X-UI включена.")
+        else:
+            logger.info("Интеграция 3X-UI отключена в .env.")
         await dp.start_polling(bot)
-
     finally:
+        if worker is not None:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+        if vpn_service is not None:
+            await vpn_service.close()
+            vpn_service = None
         await bot.session.close()
         logger.info("NordKey остановлен.")
 

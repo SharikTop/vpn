@@ -378,6 +378,29 @@ async def init_db() -> None:
             ON traffic_usage (period_id, recorded_at)
         """)
 
+        # Состояние удалённых клиентов 3X-UI.
+        # UUID и email сохраняются до первого обращения к API, чтобы повтор
+        # после ошибки сети не создавал дубликаты.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS vpn_clients (
+                telegram_id INTEGER NOT NULL,
+                inbound_id INTEGER NOT NULL CHECK (inbound_id > 0),
+                client_id TEXT NOT NULL UNIQUE,
+                email TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                synced_expires_at TEXT,
+                synced_tariff_code TEXT,
+                traffic_used_bytes INTEGER,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (telegram_id, inbound_id),
+                FOREIGN KEY (telegram_id) REFERENCES users (telegram_id)
+            )
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_vpn_clients_enabled
+            ON vpn_clients (telegram_id, enabled)
+        """)
+
         # ----------------------------------
         # ДОБАВЛЕНИЕ СТАРТОВЫХ ТАРИФОВ
         # ----------------------------------
@@ -1572,3 +1595,94 @@ async def get_transactions(
         transactions = await cursor.fetchall()
 
         return [dict(row) for row in transactions]
+
+
+# ==========================================
+# СОСТОЯНИЕ КЛИЕНТОВ 3X-UI
+# ==========================================
+
+async def get_vpn_clients(telegram_id: int) -> list[dict]:
+    async with db_connection() as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM vpn_clients WHERE telegram_id = ?", (telegram_id,)
+        )
+        return [dict(row) for row in await cursor.fetchall()]
+
+
+async def get_or_create_vpn_client(telegram_id: int, inbound_id: int) -> dict:
+    async with db_connection() as db:
+        db.row_factory = aiosqlite.Row
+        client_id = str(uuid.uuid4())
+        email = f"nordkey-{client_id}"
+        await db.execute("""
+            INSERT INTO vpn_clients (telegram_id, inbound_id, client_id, email, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(telegram_id, inbound_id) DO NOTHING
+        """, (telegram_id, inbound_id, client_id, email, get_current_time()))
+        # Снова помечаем запись как потенциально активную до удалённой операции.
+        # Даже если запрос оборвётся, её можно будет безопасно сверить.
+        await db.execute("""
+            UPDATE vpn_clients SET enabled = 1, updated_at = ?
+            WHERE telegram_id = ? AND inbound_id = ?
+        """, (get_current_time(), telegram_id, inbound_id))
+        cursor = await db.execute("""
+            SELECT * FROM vpn_clients WHERE telegram_id = ? AND inbound_id = ?
+        """, (telegram_id, inbound_id))
+        row = dict(await cursor.fetchone())
+        await db.commit()
+        return row
+
+
+async def save_vpn_client_sync(
+    telegram_id: int, inbound_id: int, enabled: bool,
+    expires_at: str | None = None, tariff_code: str | None = None,
+    traffic_used_bytes: int | None = None,
+) -> None:
+    async with db_connection() as db:
+        await db.execute("""
+            UPDATE vpn_clients
+            SET enabled = ?, synced_expires_at = ?, synced_tariff_code = ?,
+                traffic_used_bytes = COALESCE(?, traffic_used_bytes),
+                updated_at = ?
+            WHERE telegram_id = ? AND inbound_id = ?
+        """, (
+            int(enabled), expires_at, tariff_code, traffic_used_bytes,
+            get_current_time(), telegram_id, inbound_id
+        ))
+        await db.commit()
+
+
+async def get_vpn_pending_users(inbounds: dict[str, int]) -> list[int]:
+    """Доступы без подтверждённой синхронизации, а также истёкшие ключи."""
+    now = get_current_time()
+    async with db_connection() as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("""
+            SELECT telegram_id, tariff_code, expires_at
+            FROM subscriptions WHERE status = 'active' AND expires_at > ?
+        """, (now,))
+        active = {row["telegram_id"]: dict(row) for row in await cursor.fetchall()}
+        cursor = await db.execute("SELECT * FROM vpn_clients WHERE enabled = 1")
+        clients = {}
+        for row in await cursor.fetchall():
+            clients.setdefault(row["telegram_id"], []).append(dict(row))
+        pending = []
+        for uid in sorted(set(active) | set(clients)):
+            sub = active.get(uid)
+            rows = clients.get(uid, [])
+            if sub is None:
+                if rows:
+                    pending.append(uid)
+                continue
+            target = inbounds.get(sub["tariff_code"])
+            if target is None:
+                continue
+            if len(rows) != 1 or not any(
+                row["inbound_id"] == target
+                and row["synced_expires_at"] == sub["expires_at"]
+                and row["synced_tariff_code"] == sub["tariff_code"]
+                for row in rows
+            ):
+                pending.append(uid)
+        return pending

@@ -1,0 +1,245 @@
+import os
+import asyncio
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+
+from aiohttp import web
+from aiogram.types import ReplyKeyboardRemove
+
+from database import db
+from services.xui import XUIClient, XUIConfig, XUIConfigError, XUIError, reality_link
+from services.vpn import VPNService
+
+PUBLIC_KEYS = {1: "A" * 43, 2: "B" * 43, 3: "C" * 43}
+
+
+class MockPanel:
+    def __init__(self, modern):
+        self.modern = modern
+        self.clients = {}
+        self.add_count = 0
+        self.fail_add_after_commit = False
+        self.fail_disable = False
+        self.events = []
+        self.runner = None
+
+    def inbound(self, inbound_id):
+        return {
+            "id": inbound_id, "protocol": "vless", "enable": True, "port": 440 + inbound_id,
+            "settings": json.dumps({"clients": [
+                row for target, row in self.clients.values() if target == inbound_id
+            ]}),
+            "streamSettings": json.dumps({
+                "network": "tcp", "security": "reality",
+                "realitySettings": {
+                    "privateKey": "DO_NOT_LEAK_PRIVATE_KEY",
+                    "serverNames": [f"example{inbound_id}.com"], "shortIds": ["12ab"],
+                    "settings": {"publicKey": PUBLIC_KEYS[inbound_id], "fingerprint": "chrome", "spiderX": "/"},
+                },
+            }),
+        }
+
+    @staticmethod
+    def ok(obj=None):
+        return web.json_response({"success": True, "obj": obj})
+
+    async def route(self, request):
+        path = request.path.removeprefix("/private")
+        if path == "/login":
+            result = self.ok()
+            result.set_cookie("session", "test-session")
+            return result
+        if self.modern:
+            if request.headers.get("Authorization") != "Bearer dummy-token":
+                return web.Response(status=401)
+        elif request.cookies.get("session") != "test-session":
+            return web.Response(status=401)
+        if path.startswith("/panel/api/inbounds/get/"):
+            return self.ok(self.inbound(int(path.rsplit("/", 1)[1])))
+        if path == "/panel/api/clients/list":
+            return self.ok([
+                {**row, "id": index, "uuid": row["id"], "inboundIds": [target]}
+                for index, (target, row) in enumerate(self.clients.values(), 1)
+            ])
+        if path.startswith("/panel/api/clients/traffic/") or path.startswith("/panel/api/inbounds/getClientTraffics/"):
+            return self.ok({"up": 1024, "down": 2048})
+        if path.endswith("/addClient") or path.endswith("/clients/add"):
+            body = await request.json()
+            if self.modern:
+                row, target = body["client"], body["inboundIds"][0]
+            else:
+                row, target = json.loads(body["settings"])["clients"][0], body["id"]
+            self.add_count += 1
+            self.clients[row["email"]] = (target, row)
+            self.events.append(("add", target))
+            if self.fail_add_after_commit:
+                self.fail_add_after_commit = False
+                return web.Response(status=503)
+            return self.ok()
+        if "/updateClient/" in path or "/clients/update/" in path:
+            body = await request.json()
+            if self.modern:
+                email = path.rsplit("/", 1)[1]
+                target, existing = self.clients[email]
+                row = {**existing, **body}
+            else:
+                row, target = json.loads(body["settings"])["clients"][0], body["id"]
+                email = row["email"]
+            if row["enable"] is False and self.fail_disable:
+                return web.Response(status=503)
+            self.clients[email] = (target, row)
+            self.events.append(("update" if row["enable"] else "disable", target))
+            return self.ok()
+        return web.Response(status=404)
+
+    async def start(self):
+        app = web.Application()
+        app.router.add_route("*", "/private/{tail:.*}", self.route)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        return f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/private"
+
+    async def close(self):
+        await self.runner.cleanup()
+
+
+class XUITest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        old_dir, old_path, old_clock = db.DATA_DIR, db.DB_PATH, db.get_current_time
+        self.addCleanup(setattr, db, "DATA_DIR", old_dir)
+        self.addCleanup(setattr, db, "DB_PATH", old_path)
+        self.addCleanup(setattr, db, "get_current_time", old_clock)
+        db.DATA_DIR = Path(temp.name)
+        db.DB_PATH = db.DATA_DIR / "test.db"
+        self.now = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        db.get_current_time = lambda: self.now.isoformat()
+        await db.init_db()
+        await db.init_db()
+        await db.register_user(123, None, "Test")
+        async with db.db_connection() as conn:
+            await conn.execute("UPDATE users SET balance=1000000 WHERE telegram_id=123")
+            await conn.commit()
+
+    async def service(self, modern=True):
+        panel = MockPanel(modern)
+        url = await panel.start()
+        self.addAsyncCleanup(panel.close)
+        config = XUIConfig(
+            url, "vpn.example.com", {"START": 1, "STANDARD": 2, "PREMIUM": 3},
+            "modern" if modern else "legacy", token="dummy-token", username="test", password="test",
+        )
+        service = VPNService(XUIClient(config))
+        self.addAsyncCleanup(service.close)
+        return service, panel
+
+    async def test_modern_key_and_idempotent_retry(self):
+        service, panel = await self.service()
+        sub = await db.purchase_tariff(123, "START")
+        panel.fail_add_after_commit = True
+        with self.assertRaises(XUIError):
+            await service.sync_user(123)
+        self.assertEqual(await db.get_vpn_pending_users(service.client.config.inbounds), [123])
+        link1, link2 = await asyncio.gather(service.sync_user(123), service.sync_user(123))
+        self.assertEqual(link1, link2)
+        self.assertEqual(panel.add_count, 1)
+        link = urlsplit(link1)
+        params = parse_qs(link.query)
+        self.assertEqual(params["pbk"], [PUBLIC_KEYS[1]])
+        self.assertEqual(params["security"], ["reality"])
+        self.assertEqual(link.port, 441)
+        self.assertNotIn("PRIVATE_KEY", link1)
+        target, row = next(iter(panel.clients.values()))
+        self.assertEqual(target, 1)
+        self.assertEqual(row["expiryTime"], int(datetime.fromisoformat(sub["expires_at"]).timestamp()*1000))
+        self.assertEqual(row["totalGB"], 10*1024**3)
+        self.assertEqual(row["limitIp"], 1)
+        self.assertEqual((await db.get_vpn_clients(123))[0]["traffic_used_bytes"], 3072)
+        self.assertEqual(await db.get_vpn_pending_users(service.client.config.inbounds), [])
+
+    async def test_modern_upgrade_disables_old_and_renew_reuses_uuid(self):
+        service, panel = await self.service()
+        await db.purchase_tariff(123, "START")
+        first = await service.sync_user(123)
+        self.now += timedelta(days=5)
+        await db.purchase_tariff(123, "PREMIUM")
+        panel.fail_disable = True
+        with self.assertRaises(XUIError):
+            await service.sync_user(123)
+        self.assertEqual(panel.add_count, 1)
+        panel.fail_disable = False
+        paid = await service.sync_user(123)
+        self.assertNotEqual(first, paid)
+        self.assertEqual(panel.events[-2:], [("disable", 1), ("add", 3)])
+        renewal = await db.purchase_tariff(123, "PREMIUM")
+        self.assertEqual(await service.sync_user(123), paid)
+        self.assertEqual(panel.add_count, 2)
+        target, row = next((target,row) for target,row in panel.clients.values() if target == 3)
+        self.assertEqual(row["expiryTime"],int(datetime.fromisoformat(renewal["expires_at"]).timestamp()*1000))
+        self.assertEqual(row["limitIp"],5)
+        self.assertEqual(row["totalGB"],0)
+        self.assertEqual(await db.get_balance(123),700000)
+        self.now += timedelta(days=70)
+        self.assertIsNone(await service.sync_user(123))
+        self.assertTrue(all(not row["enable"] for _,row in panel.clients.values()))
+
+    async def test_legacy_cookie_and_client_payload(self):
+        service, panel = await self.service(False)
+        await db.purchase_tariff(123, "STANDARD")
+        first = await service.sync_user(123)
+        self.assertEqual(urlsplit(first).port,442)
+        self.assertEqual(parse_qs(urlsplit(first).query)["pbk"], [PUBLIC_KEYS[2]])
+        await db.purchase_tariff(123, "STANDARD")
+        self.assertEqual(await service.sync_user(123), first)
+        self.assertEqual(panel.add_count,1)
+        self.assertEqual(next(iter(panel.clients.values()))[1]["limitIp"], 3)
+        self.now += timedelta(days=61)
+        await service.sync_user(123)
+        self.assertFalse(next(iter(panel.clients.values()))[1]["enable"])
+
+    async def test_configuration_rejects_bad_inbound_ids_and_insecure_remote(self):
+        with self.assertRaises(XUIConfigError):
+            XUIConfig("https://panel.example.com","vpn.example.com", {"START":1,"STANDARD":1,"PREMIUM":3},"modern",token="x").validate()
+        with self.assertRaises(XUIConfigError):
+            XUIConfig("http://panel.example.com","vpn.example.com", {"START":1,"STANDARD":2,"PREMIUM":3},"modern",token="x").validate()
+
+    async def test_reality_link_never_falls_back_to_private_key(self):
+        panel=MockPanel(True)
+        inbound=panel.inbound(1)
+        stream=json.loads(inbound["streamSettings"])
+        stream["realitySettings"]["settings"].pop("publicKey")
+        inbound["streamSettings"]=json.dumps(stream)
+        with self.assertRaises(XUIError):
+            reality_link(inbound,"test","vpn.example.com")
+
+    async def test_telegram_key_and_keyboard_removed(self):
+        with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"}):
+            import bot
+        service, panel = await self.service()
+        with patch.object(bot, "vpn_service", service):
+            message=SimpleNamespace(from_user=SimpleNamespace(id=123),answer=AsyncMock(),chat=SimpleNamespace(type="private"))
+            await bot.menu_handler(message)
+            self.assertIsInstance(message.answer.await_args_list[0].kwargs["reply_markup"],ReplyKeyboardRemove)
+            callback=SimpleNamespace(data="tariff:buy:START",from_user=SimpleNamespace(id=123),
+                answer=AsyncMock(),message=SimpleNamespace(chat=SimpleNamespace(type="private"),edit_text=AsyncMock()))
+            await bot.tariff_purchase_handler(callback)
+            text=callback.message.edit_text.await_args.args[0]
+            self.assertIn("vless://",text)
+            self.assertIn("Ключ готов",text)
+            callback.message.chat.type="group"
+            callback.message.edit_text.reset_mock()
+            await bot.show_vpn_key(callback)
+            callback.message.edit_text.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()
