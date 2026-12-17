@@ -33,31 +33,31 @@ class XUIConfig:
     allow_http: bool = False
 
     @classmethod
-    def from_env(cls, *, check_only: bool = False) -> XUIConfig | None:
+    def from_env(cls, *, check_only: bool = False, prefix: str = "XUI") -> XUIConfig | None:
         if not check_only and os.getenv("XUI_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
             return None
         try:
             inbounds = {
-                code: int(os.environ[f"XUI_INBOUND_{code}"])
+                code: int(os.environ[f"{prefix}_INBOUND_{code}"])
                 for code in ("START", "STANDARD", "PREMIUM")
             }
             ports = {
-                code: int(os.environ[f"XUI_PUBLIC_PORT_{code}"])
-                for code in inbounds if os.getenv(f"XUI_PUBLIC_PORT_{code}")
+                code: int(os.environ[f"{prefix}_PUBLIC_PORT_{code}"])
+                for code in inbounds if os.getenv(f"{prefix}_PUBLIC_PORT_{code}")
             }
             config = cls(
-                panel_url=os.environ["XUI_PANEL_URL"].strip().rstrip("/"),
-                public_host=os.environ["XUI_PUBLIC_HOST"].strip(),
+                panel_url=os.environ[f"{prefix}_PANEL_URL"].strip().rstrip("/"),
+                public_host=os.environ[f"{prefix}_PUBLIC_HOST"].strip(),
                 inbounds=inbounds,
-                api_mode=os.getenv("XUI_API_MODE", "modern").strip().lower(),
-                token=os.getenv("XUI_API_TOKEN", "").strip(),
-                username=os.getenv("XUI_USERNAME", ""),
-                password=os.getenv("XUI_PASSWORD", ""),
+                api_mode=os.getenv(f"{prefix}_API_MODE", "modern").strip().lower(),
+                token=os.getenv(f"{prefix}_API_TOKEN", "").strip(),
+                username=os.getenv(f"{prefix}_USERNAME", ""),
+                password=os.getenv(f"{prefix}_PASSWORD", ""),
                 public_ports=ports,
-                allow_http=os.getenv("XUI_ALLOW_HTTP", "false").lower() in {"1", "true", "yes"},
+                allow_http=os.getenv(f"{prefix}_ALLOW_HTTP", "false").strip().lower() in {"1", "true", "yes"},
             )
         except (KeyError, ValueError):
-            raise XUIConfigError("Проверь переменные XUI в .env.") from None
+            raise XUIConfigError(f"Проверь переменные {prefix} в .env.") from None
         config.validate()
         return config
 

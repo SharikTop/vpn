@@ -104,12 +104,12 @@ async def traffic_alert(bot, row, used):
         await conn.execute("INSERT OR IGNORE INTO traffic_notices VALUES (?,?)", (row["subscription_id"], stage))
         await conn.commit()
 
-async def traffic_worker(client, bot, notices):
+async def traffic_worker(vpn_service, bot, notices):
     while True:
         try:
             for row in await traffic_rows():
                 try:
-                    used = await client.traffic(row["email"])
+                    used = await vpn_service.traffic(row)
                     if type(used) is int and used >= 0:
                         await save_snapshot(row["client_id"], used)
                         if notices:

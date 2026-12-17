@@ -40,13 +40,13 @@ from database.db import (
     disable_promo,
     redeem_promo,
     get_referral_summary,
-    get_vpn_pending_users,
 )
 
 from services.xui import XUIConfig, XUIClient, XUIError, reality_link
 from services.vpn import VPNService
 from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
+from services import servers as registry
 
 from keyboards.inline import (
     balance_keyboard,
@@ -212,6 +212,7 @@ def subscription_keyboard(tariff_code: str | None = None) -> InlineKeyboardMarku
     target = f"tariff:select:{tariff_code}" if tariff_code in PAID_TARIFF_CODES else "tariff:list"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔑 Получить VPN-ключ", callback_data="vpn:key")],
+        [InlineKeyboardButton(text="🌐 Серверы", callback_data="server:list")],
         [InlineKeyboardButton(text=action, callback_data=target)],
         [
             InlineKeyboardButton(text="Устройства", callback_data="subscription:devices"),
@@ -249,9 +250,7 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
     traffic_title = "Трафик за период"
     measured = None
     if vpn_service is not None:
-        target = vpn_service.client.config.inbounds.get(subscription["tariff_code"])
-        remote = next((row for row in await get_vpn_clients(telegram_id)
-                       if row["inbound_id"] == target and row["enabled"]), None)
+        remote = await vpn_service.current_identity(telegram_id, subscription)
         measured = await ops.snapshot(remote["client_id"]) if remote else None
         traffic_used = measured["used"] if measured else None
         traffic_limit = subscription.get("traffic_limit_bytes")
@@ -278,6 +277,10 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
         if traffic_limit and traffic_used >= traffic_limit:
             traffic_text += "\n⚠️ Лимит исчерпан"
     devices = await get_subscription_devices(telegram_id)
+    location = ""
+    if vpn_service:
+        chosen = await vpn_service.desired(telegram_id, subscription["tariff_code"])
+        location = f"Сервер  <b>{escape(chosen.label)}</b>\n\n"
     return (
         section_title("Подписка") + "\n\n"
         f"🟢 <b>{tariff_name}</b>  ·  Активна\n\n"
@@ -286,6 +289,7 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
         f"Начало  {started_at}\n"
         f"До  <b>{expires_at}</b>"
         "</blockquote>\n\n"
+        f"{location}"
         f"<b>{traffic_title}</b>\n{traffic_text}\n\n"
         + (
             f"<b>Одновременные IP</b>\nДо {subscription['device_limit']}"
@@ -297,9 +301,9 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
 
 TARIFF_ICONS = {"START": "◇", "STANDARD": "◆", "PREMIUM": "✦"}
 SERVER_ACCESS_LABELS = {
-    "basic": "VPN-сервер — Нидерланды",
-    "extended": "VPN-сервер — Нидерланды",
-    "all": "VPN-сервер — Нидерланды",
+    "basic": "Основной VPN-сервер",
+    "extended": "Основной и STANDARD (по доступности)",
+    "all": "Все доступные серверы NordKey",
 }
 
 
@@ -616,6 +620,7 @@ async def tariff_purchase_handler(callback: CallbackQuery):
 def vpn_key_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔑 Получить VPN-ключ", callback_data="vpn:key")],
+        [InlineKeyboardButton(text="🌐 Серверы", callback_data="server:list")],
         [InlineKeyboardButton(text="‹ К подписке", callback_data="subscription:refresh")],
         [menu_button()],
     ])
@@ -681,24 +686,11 @@ async def subscription_refresh_handler(callback: CallbackQuery):
     await callback.answer()
     if vpn_service is not None:
         try:
-            uid = callback.from_user.id
-            sub = await get_active_subscription(uid)
-            if sub:
-                target = vpn_service.client.config.inbounds.get(sub["tariff_code"])
-                identity = next((r for r in await get_vpn_clients(uid)
-                    if r["inbound_id"] == target and r["enabled"]
-                    and r["synced_expires_at"] == sub["expires_at"]), None)
-                if identity:
-                    # Обычное обновление экрана не меняет конфигурацию Xray.
-                    measured = await ops.snapshot(identity["client_id"])
-                    if not measured or (datetime.now(timezone.utc) -
-                            datetime.fromisoformat(measured["measured_at"])).total_seconds() >= 30:
-                        used = await vpn_service.client.traffic(identity["email"])
-                        await ops.save_snapshot(identity["client_id"], used)
-                else:
-                    await vpn_service.sync_user(uid)
+            await vpn_service.refresh_traffic(callback.from_user.id)
         except XUIError:
             pass
+        except Exception:
+            logger.warning("Не удалось обновить VPN-данные.")
     text, keyboard = await subscription_screen(callback.from_user.id)
     await edit_screen(callback, text, keyboard)
 
@@ -711,16 +703,17 @@ async def devices_handler(callback: CallbackQuery):
         await callback.answer("Нет активной подписки.", show_alert=True)
         return
     if vpn_service is not None:
-        target = vpn_service.client.config.inbounds.get(subscription["tariff_code"])
-        identity = next((r for r in await get_vpn_clients(uid) if r["inbound_id"] == target and r["enabled"]), None)
-        state = "Настроен" if identity and identity["synced_expires_at"] == subscription["expires_at"] else "Ожидает синхронизации"
+        chosen = await vpn_service.desired(uid, subscription["tariff_code"])
+        identity = await vpn_service.current_identity(uid, subscription)
+        state = "✅ Настроен" if identity else "Ожидает синхронизации"
         text = (
             section_title("Подключения") + "\n\n"
             f"Тариф: <b>{escape(subscription['tariff_code'])}</b>\n"
-            f"Ключ: {state} (по данным бота)\n"
-            f"До <b>{subscription['device_limit']}</b> одновременных IP-адресов.\n\n"
-            "Один ключ можно импортировать на свои устройства. "
-            "Ограничение IP не является точным подсчётом физических устройств."
+            f"Сервер: <b>{escape(chosen.label)}</b>\n"
+            f"VPN-ключ: {state} (по данным бота)\n"
+            f"Лимит подключений: <b>{subscription['device_limit']} IP</b>\n\n"
+            "Один ключ можно использовать на своих устройствах. "
+            "Лимит применяется к IP-адресам, а не физическим устройствам."
         )
         await edit_screen(callback, text, InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="‹ К подписке", callback_data="subscription:refresh")],
@@ -1000,7 +993,7 @@ async def admin_handler(message: Message):
         return
     stats = await get_admin_stats()
     active = stats["active"]
-    pending = (len(await get_vpn_pending_users(vpn_service.client.config.inbounds))
+    pending = (len(await vpn_service.pending_users())
                if vpn_service is not None else None)
     backend = "Включена" if vpn_service is not None else "Отключена"
     notifications = "Включены" if os.getenv("NOTIFICATIONS_ENABLED", "false").strip().lower() in {"1", "true", "yes"} else "Отключены"
@@ -1035,13 +1028,16 @@ async def admin_handler(message: Message):
         "/admin_broadcast_status ID — отчёт",
         "/admin_backup — локальная резервная копия",
         "/admin_referrals — сводка приглашений",
+        "/admin_servers — серверы и состояние",
+        "/admin_server ID ON/OFF CONFIRM — включить/отключить дополнительный сервер",
     ]
     await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Пользователи", callback_data="owner:users"),
          InlineKeyboardButton(text="Промокоды", callback_data="owner:promos")],
         [InlineKeyboardButton(text="Приглашения", callback_data="owner:referrals"),
          InlineKeyboardButton(text="Резервные копии", callback_data="owner:backup")],
-        [InlineKeyboardButton(text="Рассылки", callback_data="owner:broadcast")],
+        [InlineKeyboardButton(text="Рассылки", callback_data="owner:broadcast"),
+         InlineKeyboardButton(text="Серверы", callback_data="owner:servers")],
     ]))
 
 
@@ -1117,7 +1113,7 @@ async def admin_user_handler(message: Message):
     lines.append("")
     lines.append(f"Ключи отмечены активными в БД: {sum(bool(c['enabled']) for c in clients)}")
     for row in clients[:10]:
-        lines.append(f"• inbound {row['inbound_id']}: "
+        lines.append(f"• {escape(row['server_id'])} / inbound {row['inbound_id']}: "
                      + ("активен в БД" if row["enabled"] else "отключён в БД"))
     lines += ["", f"/admin_sync {uid} — сверить доступ с подпиской"]
     await message.answer("\n".join(lines))
@@ -1281,6 +1277,8 @@ async def owner_menu_handler(callback: CallbackQuery):
         latest = escape(files[0].name) if files else "ещё нет"
         text = (section_title("Копии") + f"\n\nЛокальных копий: {len(files)}\nПоследняя: {latest}"
                 "\nЕжедневно, до 7 копий на диске бота.\n/admin_backup — создать сейчас.")
+    elif action == "servers":
+        text = await admin_servers_text()
     elif action == "broadcast":
         text = (section_title("Рассылки") + "\n\n/admin_broadcast ALL ТЕКСТ — предпросмотр"
                 "\nВместо ALL: START, STANDARD, PREMIUM.\nОтправка только после подтверждения.")
@@ -1415,48 +1413,163 @@ async def admin_referrals_handler(message: Message):
         await message.answer(await referral_admin_text())
 
 
+def health_label(server_id: str) -> str:
+    status = vpn_service.health.get(server_id) if vpn_service else None
+    if not status:
+        return "Не проверен"
+    age = (datetime.now(timezone.utc) - status.checked_at).total_seconds()
+    if age > 600:
+        return "Замер устарел"
+    if status.xray_state in {"stop", "error"}:
+        return "Xray остановлен / ошибка"
+    return "Панель доступна" if status.ok else "Проверка панели не пройдена"
+
+
+@dp.callback_query(F.data == "server:list")
+async def server_list_handler(callback: CallbackQuery):
+    uid = callback.from_user.id
+    sub = await get_active_subscription(uid)
+    if not sub:
+        await callback.answer("Нужна активная подписка.", show_alert=True)
+        return
+    if not vpn_service:
+        await callback.answer("VPN пока не настроен.", show_alert=True)
+        return
+    chosen = await vpn_service.desired(uid, sub["tariff_code"])
+    enabled = await registry.enabled_servers()
+    lines = [section_title("Серверы"), "",
+             f"Тариф: <b>{escape(sub['tariff_code'])}</b>",
+             f"Выбран: <b>{escape(chosen.label)}</b>", ""]
+    buttons = []
+    for id_, server in vpn_service.servers.items():
+        if id_ not in enabled:
+            continue
+        if not server.permits(sub["tariff_code"]):
+            lines.append(f"🔒 {escape(server.label)} — {server.tier.upper()}")
+            continue
+        lines.append(f"{'✓' if chosen.id == id_ else '•'} {escape(server.label)} — {health_label(id_)}")
+        if chosen.id != id_:
+            buttons.append([InlineKeyboardButton(text=server.label, callback_data=f"server:select:{id_}")])
+    if sub["tariff_code"] == "START":
+        lines += ["", "START использует основной сервер; смена локации доступна на платном тарифе."]
+    else:
+        lines += ["", "При смене локации прежний ключ будет отключён. Срок и цена подписки не меняются."]
+    buttons += [[InlineKeyboardButton(text="🔑 Получить ключ", callback_data="vpn:key")],
+                [InlineKeyboardButton(text="‹ К подписке", callback_data="subscription:refresh")], [menu_button()]]
+    await edit_screen(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("server:select:"))
+async def server_select_handler(callback: CallbackQuery):
+    id_ = callback.data.split(":",2)[2]
+    sub = await get_active_subscription(callback.from_user.id)
+    server = vpn_service.servers.get(id_) if vpn_service else None
+    if not sub or not server or not server.permits(sub["tariff_code"]) or id_ not in await registry.enabled_servers():
+        await callback.answer("Сервер недоступен для твоего тарифа.", show_alert=True)
+        return
+    text = (section_title("Смена сервера") + f"\n\nПереключиться на <b>{escape(server.label)}</b>?\n\n"
+            "Старый ключ будет отключён до активации нового. Срок и баланс не изменятся.")
+    await edit_screen(callback, text, InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Подтвердить", callback_data=f"server:confirm:{id_}")],
+        [InlineKeyboardButton(text="‹ Серверы", callback_data="server:list")],
+    ]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("server:confirm:"))
+async def server_confirm_handler(callback: CallbackQuery):
+    if not vpn_service or callback.message.chat.type != "private":
+        await callback.answer("VPN недоступен.", show_alert=True)
+        return
+    id_ = callback.data.split(":",2)[2]
+    await callback.answer("Проверяем сервер…")
+    try:
+        link = await vpn_service.select_server(callback.from_user.id, id_)
+        if not link:
+            raise XUIError("Нет активной подписки.")
+        text = (section_title("VPN-ключ") + "\n\n✓ <b>Ключ готов</b>\n\n"
+                f"<code>{escape(link)}</code>\n\nИмпортируй его в VPN-приложение. Не передавай ключ другим.")
+    except XUIError as exc:
+        # Only adapter/service-generated safe errors, no raw panel payload.
+        text = section_title("Серверы") + f"\n\n{escape(str(exc))}\n\nПроверь выбранный сервер и повтори без оплаты."
+    except Exception:
+        logger.error("Ошибка переключения сервера.")
+        text = section_title("Серверы") + "\n\nНе удалось завершить переключение. Попробуй позже."
+    await edit_screen(callback, text, vpn_key_keyboard())
+
+
+async def admin_servers_text() -> str:
+    if not vpn_service:
+        return section_title("Серверы") + "\n\nVPN отключён или включён диагностический режим."
+    enabled = await registry.enabled_servers()
+    counts = await registry.counts()
+    lines = [section_title("Серверы"), ""]
+    for id_, server in vpn_service.servers.items():
+        health = vpn_service.health.get(id_)
+        lines += [f"<b>{escape(server.label)}</b> · <code>{escape(id_)}</code>",
+                  f"Доступ: {server.tier} · {'Включён' if id_ in enabled else 'Отключён'}",
+                  f"{health_label(id_)}" + (f" · проверка {health.elapsed_ms} мс" if health else ""),
+                  f"Потенциально активных ключей в БД: {counts.get(id_,0)}"]
+        fresh = health and (datetime.now(timezone.utc)-health.checked_at).total_seconds() <= 600
+        cpu = f"{health.cpu_percent:.1f}%" if fresh and health.cpu_percent is not None else "нет данных"
+        ram = f"{health.ram_percent:.1f}%" if fresh and health.ram_percent is not None else "нет данных"
+        lines += [f"CPU: {cpu} · RAM: {ram}", ""]
+    lines += ["Счётчик ключей не равен онлайн-клиентам; проверка API не является тестом скорости VPN.",
+              "Добавь панель в .env и перезапусти бота.",
+              "/admin_server ID ON CONFIRM — открыть доступ",
+              "/admin_server ID OFF CONFIRM — закрыть доступ и начать перенос на основной.",
+              "Не удаляй старую панель из .env, пока остаются активные ключи."]
+    return "\n".join(lines)
+
+
+@dp.message(Command("admin_servers"))
+async def admin_servers_handler(message: Message):
+    if await require_owner(message):
+        await message.answer(await admin_servers_text())
+
+
+@dp.message(Command("admin_server"))
+async def admin_server_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    if len(args) != 4 or args[2].upper() not in {"ON", "OFF"} or args[3] != "CONFIRM":
+        await message.answer("Формат: /admin_server ID ON/OFF CONFIRM")
+        return
+    if not vpn_service:
+        await message.answer("VPN отключён.")
+        return
+    try:
+        enabled = args[2].upper() == "ON"
+        await vpn_service.set_server_enabled(args[1].lower(), enabled, message.from_user.id)
+        await message.answer("Сервер открыт для выбора." if enabled else
+            "Выбор сервера закрыт. Фоновая сверка отключит старые ключи и перенесёт пользователей на основной. "
+            "Если панель недоступна, перенос ожидает подтверждённого отключения. Не удаляй панель из .env.")
+    except XUIError as exc:
+        await message.answer(escape(str(exc)))
+    except Exception:
+        logger.error("Ошибка изменения состояния сервера.")
+        await message.answer("Не удалось изменить состояние сервера.")
+
+
 async def check_xui_connection() -> None:
-    """Read-only diagnostic mode: no VPN provisioning and no secrets in logs."""
-    client = None
+    """Read-only diagnostic for all configured panels."""
+    servers = {}
     try:
         config = XUIConfig.from_env(check_only=True)
-        if config is None:
-            logger.error("XUI CHECK: отсутствует конфигурация.")
-            return
-        client = XUIClient(config)
-        passed = 0
-        for plan, inbound_id in config.inbounds.items():
-            try:
-                inbound = await client.inbound(inbound_id)
-                if inbound.get("id") != inbound_id:
-                    raise XUIError("API вернул другой inbound ID.")
-                # Validate link generation with a dummy UUID; never log the link.
-                reality_link(inbound, "00000000-0000-4000-8000-000000000000",
-                             config.public_host, config.public_ports.get(plan))
-                # Also validate the expected port (NAT may intentionally differ).
-                port = int(inbound["port"])
-                logger.info("XUI CHECK %s: OK | ID=%d | порт inbound=%d", plan, inbound_id, port)
-                passed += 1
-            except XUIError as error:
-                logger.warning("XUI CHECK %s: FAIL | ID=%d | %s", plan, inbound_id, str(error))
-            except Exception:
-                logger.warning("XUI CHECK %s: FAIL | ID=%d | неожиданный формат или ошибка.", plan, inbound_id)
-        if config.api_mode == "modern":
-            try:
-                rows = await client.request("GET", "/panel/api/clients/list")
-                if not isinstance(rows, list):
-                    raise XUIError("Неверный формат списка клиентов.")
-                logger.info("XUI CHECK clients/list: OK")
-            except XUIError as error:
-                logger.warning("XUI CHECK clients/list: FAIL | %s", str(error))
-        logger.info("XUI CHECK завершён: %d/3 inbound. Выдача ключей отключена.", passed)
+        servers = registry.read_servers(config)
+        for id_, server in servers.items():
+            status = await registry.probe(server)
+            logger.info("XUI CHECK %s: %s (%d ms). Выдача ключей отключена.",
+                        id_, "OK" if status.ok and status.xray_state not in {"stop","error"} else "FAIL", status.elapsed_ms)
     except XUIError as error:
         logger.warning("XUI CHECK: %s", str(error))
     except Exception:
         logger.warning("XUI CHECK: ошибка диагностики (без вывода секретов).")
     finally:
-        if client is not None:
-            await client.close()
+        for server in servers.values():
+            await server.client.close()
 
 
 async def main():
@@ -1474,8 +1587,11 @@ async def main():
         else:
             config = XUIConfig.from_env()
             if config is not None:
-                vpn_service = VPNService(XUIClient(config))
+                servers = registry.read_servers(config)
+                vpn_service = VPNService(servers["primary"].client, servers)
+                await vpn_service.initialize()
                 worker = asyncio.create_task(vpn_service.worker())
+                extra_tasks.append(asyncio.create_task(vpn_service.health_worker()))
                 logger.info("Интеграция 3X-UI включена.")
             else:
                 logger.info("Интеграция 3X-UI отключена в .env.")
@@ -1487,7 +1603,7 @@ async def main():
         extra_tasks.append(asyncio.create_task(ops.backup_worker()))
         extra_tasks.append(asyncio.create_task(ops.broadcast_worker(bot)))
         if vpn_service is not None:
-            extra_tasks.append(asyncio.create_task(ops.traffic_worker(vpn_service.client, bot, notices_task is not None)))
+            extra_tasks.append(asyncio.create_task(ops.traffic_worker(vpn_service, bot, notices_task is not None)))
         await dp.start_polling(bot)
     finally:
         for task in extra_tasks:
