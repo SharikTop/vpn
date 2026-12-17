@@ -52,7 +52,8 @@ AUDIT_ACTIONS = frozenset({
     "test_credit", "test_debit", "extend", "revoke", "maintenance_on", "maintenance_off",
     "promo_create", "promo_disable", "server_on", "server_off",
     "broadcast_draft", "broadcast_queue", "finance_income", "finance_expense", "finance_void",
-    "sync_ok", "sync_failed", "backup_ok", "backup_failed", "restore_check_ok", "restore_check_failed"
+    "sync_ok", "sync_failed", "backup_ok", "backup_failed", "restore_check_ok", "restore_check_failed",
+    "emoji_set", "emoji_reset", "banner_set", "banner_reset"
 })
 
 
@@ -754,6 +755,8 @@ async def init_db() -> None:
     await init_operations()
     from services.finance import init_finance
     await init_finance()
+    from services.visual import init_visual
+    await init_visual()
     try:
         DB_PATH.chmod(0o600)
     except OSError:
@@ -2171,7 +2174,7 @@ async def get_due_subscription_notices(limit: int = 50) -> list[dict]:
                 FROM subscriptions
                 WHERE status = 'active' AND expires_at > ? AND expires_at <= ?
             )
-            SELECT * FROM due d
+            SELECT d.*, u.first_name FROM due d JOIN users u ON u.telegram_id=d.telegram_id
             WHERE NOT EXISTS (
                 SELECT 1 FROM subscription_notices n
                 WHERE n.subscription_id=d.subscription_id AND n.expires_at=d.expires_at

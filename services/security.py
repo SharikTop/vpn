@@ -75,7 +75,7 @@ CORE_TABLES = {
     "vpn_clients": {"telegram_id","client_id","enabled"},
     "deposits": {"deposit_id","status","amount"},
 }
-OPTIONAL_TABLES = {"purchase_intents","finance_entries","admin_audit"}
+OPTIONAL_TABLES = {"purchase_intents","finance_entries","admin_audit","visual_emojis","visual_settings"}
 
 
 def verify_backup(source: Path, folder: Path):

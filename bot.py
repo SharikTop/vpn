@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance, security, readiness
+from services import info, monitoring, finance, security, readiness, visual
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -223,43 +223,56 @@ def day_label(days: int | None) -> str:
 async def edit_screen(callback: CallbackQuery, text: str, reply_markup: InlineKeyboardMarkup) -> None:
     """Повторное открытие того же экрана не вызывает ошибку Telegram."""
     try:
-        await callback.message.edit_text(text, reply_markup=reply_markup)
+        await visual.send_text(callback.message.edit_text,text,reply_markup=reply_markup)
     except TelegramBadRequest as error:
         if "message is not modified" not in str(error).lower():
             raise
 
 
 async def get_home_text(telegram_id: int) -> str:
-    user = await get_user(telegram_id)
+    user=await get_user(telegram_id)
     if user is None:
-        return section_title(tr('Главное меню')) + tr('\n\nОтправь /start, чтобы создать профиль.')
-    name = escape(user["first_name"] or tr('друг'))
-    subscription = await get_active_subscription(telegram_id)
+        return section_title(tr("Главное меню")) + tr("\n\nОтправь /start, чтобы создать профиль.")
+    name=escape(str(user["first_name"] or tr("друг"))[:80])
+    subscription=await get_active_subscription(telegram_id)
     if subscription:
-        status = (
-            (
-                '🟢 <b>' +
-                format(escape(subscription['tariff_name']), '') +
-                format(tr('</b> · Активна\nОсталось: <b>'), '') +
-                format(day_label(days_remaining(subscription['expires_at'])), '') +
-                format(tr('</b>\nДо '), '') +
-                format(format_subscription_date(subscription['expires_at']), '')
-            )
-        )
+        status=(visual.icon("success")+" <b>"+escape(subscription["tariff_name"])+
+                tr("</b> · Активна\nОсталось: <b>","</b> · Active\nRemaining: <b>")+
+                day_label(days_remaining(subscription["expires_at"]))+"</b>\n"+
+                tr("До ","Until ")+format_subscription_date(subscription["expires_at"]))
     else:
-        status = tr('⚪ <b>Нет активной подписки</b>\nВыбери тариф, чтобы начать.')
-    banner = await maintenance_banner()
-    return (
-        (
-            format(tr('<b>NORDKEY</b>\n<i>Приватность без границ</i>\n\nПривет, <b>'), '') +
-            format(name, '') +
-            '</b>!\n\n<blockquote>' +
-            format(status, '') +
-            format(tr('</blockquote>\n\nБаланс  <b>'), '') +
-            format(format_money(user['balance']), '') +
-            '</b>'
-        ) + banner
-    )
+        status=tr("⚪ <b>Нет активной подписки</b>\nВыбери тариф, чтобы начать.",
+                  "⚪ <b>No active subscription</b>\nChoose a plan to get started.")
+    return ("<b>NORDKEY</b>  "+visual.icon("welcome")+"\n"+
+            tr("<i>Приватность без границ.</i>\n\nПривет, <b>","<i>Privacy without borders.</i>\n\nHi, <b>")+
+            name+"</b>!\n\n<blockquote>"+status+"</blockquote>\n\n"+
+            tr("Баланс  <b>","Balance  <b>")+format_money(user["balance"])+"</b>"+
+            await maintenance_banner())
+
+
+async def welcome_screen(telegram_id: int):
+    user=await get_user(telegram_id)
+    name=escape(str((user or {}).get("first_name") or tr("друг"))[:80])
+    start=next((t for t in await get_tariffs() if t["code"]=="START" and t["price"]==0),None)
+    maintenance=await maintenance_enabled()
+    available=start is not None and not await has_used_start(telegram_id)
+    text=("<b>NORDKEY</b>  "+visual.icon("welcome")+"\n"+
+          tr("<i>Приватность без границ.</i>\n\nДобро пожаловать, <b>",
+             "<i>Privacy without borders.</i>\n\nWelcome, <b>")+
+          name+"</b>!\n\n"+
+          tr("Твой VPN-доступ — в одном месте. Выбирай тариф, получай ключ и подключайся из удобного приложения.",
+             "Your VPN access in one place. Choose a plan, get your key and connect in a compatible app."))
+    rows=[]
+    if available:
+        text+="\n\n<blockquote>"+visual.icon("start")+" "+tr("<b>Твой бесплатный START</b>","<b>Your free START</b>")+"\n"
+        text+=day_label(start["duration_days"])+" · "+tariff_traffic(start)+" · "+str(start["device_limit"])+" IP</blockquote>"
+        if not maintenance:
+            text+=tr("\n\nНачни с пробного доступа.","\n\nStart with trial access.")
+            rows.append([info.button("Активировать START","Activate START","tariff:select:START")])
+    text+=await maintenance_banner()
+    rows += [[info.button("Тарифы","Plans","tariff:list"),info.button("О NordKey","About NordKey","menu:about")],
+             [menu_button()]]
+    return text,InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def maintenance_banner():
@@ -444,10 +457,12 @@ def get_tariffs_text(tariffs: list[dict], used_start: bool = False) -> str:
             suffix = tr('\n<i>Уже активирован</i>') if used_start else tr('\n<i>Только одна активация</i>')
         elif code == "STANDARD":
             suffix = tr('\n<i>Для ежедневного использования</i>')
+        elif code == "PREMIUM":
+            suffix = tr('\n<i>Максимум возможностей NordKey</i>','\n<i>All available NordKey locations</i>')
         cards.append(
             (
                 '<blockquote>' +
-                format(TARIFF_ICONS.get(code, '◇'), '') +
+                (visual.icon(code.lower()) if code in TARIFF_ICONS else "◇") +
                 ' <b>' +
                 format(name, '') +
                 '</b>\n<b>' +
@@ -483,7 +498,7 @@ def tariff_description(tariff: dict) -> str:
     return (
         section_title(tr('Тариф')) + (
             '\n\n' +
-            format(TARIFF_ICONS.get(code, '◇'), '') +
+            (visual.icon(code.lower()) if code in TARIFF_ICONS else "◇") +
             ' <b>' +
             format(escape(tariff['name']), '') +
             '</b>\n<b>' +
@@ -554,20 +569,31 @@ async def start_handler(message: Message):
     args = (message.text or "").split(maxsplit=1)
     payload = args[1].strip() if len(args) == 2 else ""
     referral_token = payload.removeprefix("ref_") if payload.startswith("ref_") else None
-    await register_user(
+    created = await register_user(
         telegram_id=telegram_id,
         username=username,
         first_name=first_name,
         referral_token=referral_token,
     )
-    await show_home(message, telegram_id)
+    if created:
+        banner=visual.banner_file_id()
+        if banner:
+            try:
+                await message.answer_photo(banner)
+            except Exception:
+                # Cosmetic delivery must never block the actual welcome.
+                logger.warning("Не удалось отправить приветственный баннер.")
+        text,kb=await welcome_screen(telegram_id)
+        await visual.send_text(message.answer,text,reply_markup=kb)
+    else:
+        await show_home(message, telegram_id)
 
 
 async def show_home(message: Message, telegram_id: int) -> None:
     # Telegram требует отдельного сообщения для ReplyKeyboardRemove:
     # нельзя одновременно удалить ReplyKeyboard и приложить inline-кнопки.
     await message.answer(tr('Меню NordKey'), reply_markup=ReplyKeyboardRemove())
-    await message.answer(await get_home_text(telegram_id), reply_markup=main_inline_keyboard())
+    await visual.send_text(message.answer,await get_home_text(telegram_id),reply_markup=main_inline_keyboard())
 
 
 @dp.message(Command("menu"))
@@ -749,7 +775,7 @@ async def tariff_purchase_handler(callback: CallbackQuery):
     await edit_screen(
         callback,
         section_title(tr('Подписка')) + (
-            format(tr('\n\n✓ <b>Подписка оформлена</b>\n\n<blockquote><b>'), '') +
+            '\n\n'+visual.icon('success')+' '+tr('<b>Подписка оформлена</b>','<b>Subscription activated</b>')+'\n\n<blockquote><b>' +
             format(tariff_name, '') +
             format(tr('</b>\nДействует до  <b>'), '') +
             format(escape(expires_text), '') +
@@ -770,6 +796,14 @@ def vpn_key_keyboard() -> InlineKeyboardMarkup:
         [info.button("Как подключиться","How to connect","menu:help")],
         [menu_button()],
     ])
+
+
+def key_ready_text(link):
+    return (section_title(tr("VPN-ключ"))+"\n\n"+visual.icon("key")+" "+
+            tr("<b>Ключ готов</b>","<b>Your key is ready</b>")+"\n\n"+
+            "<code>"+escape(link)+"</code>\n\n"+
+            tr("<b>Как подключиться</b>\n1. Нажми на ключ, чтобы скопировать.\n2. Импортируй его в VPN-приложение.\n3. Включи подключение.\n\n<i>Твой ключ — личный. Не передавай его другим.</i>",
+               "<b>How to connect</b>\n1. Tap the key to copy it.\n2. Import it into your VPN app.\n3. Connect.\n\n<i>Your key is personal. Never share it.</i>"))
 
 
 async def show_vpn_key(callback: CallbackQuery) -> None:
@@ -793,13 +827,7 @@ async def show_vpn_key(callback: CallbackQuery) -> None:
             if link is None:
                 text = section_title(tr('VPN-ключ')) + tr('\n\nАктивной подписки нет.')
             else:
-                text = (
-                    section_title(tr('VPN-ключ')) + (
-                        format(tr('\n\n✓ <b>Ключ готов</b>\n\n<code>'), '') +
-                        format(escape(link), '') +
-                        format(tr('</code>\n\nНажми на ключ, чтобы скопировать его, и импортируй в приложение с поддержкой VLESS + REALITY.\n<i>Не передавай ключ другим пользователям.</i>'), '')
-                    )
-                )
+                text=key_ready_text(link)
     await edit_screen(callback, text, vpn_key_keyboard())
 
 
@@ -1170,6 +1198,7 @@ async def admin_handler(message: Message):
         "/admin_security — безопасность",
         "/admin_audit — журнал действий",
         "/admin_preflight — готовность к запуску",
+        "/admin_emoji — оформление и премиум-эмодзи",
         "/admin_maintenance ON/OFF CONFIRM — режим техработ",
         "/admin_servers — серверы и состояние",
         "/admin_server ID ON/OFF CONFIRM — включить/отключить дополнительный сервер",
@@ -1185,7 +1214,8 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="Техработы", callback_data="owner:maintenance")],
         [InlineKeyboardButton(text="Финансы", callback_data="owner:finance"),
          InlineKeyboardButton(text="Безопасность", callback_data="owner:security")],
-        [InlineKeyboardButton(text="Готовность к запуску", callback_data="owner:preflight")],
+        [InlineKeyboardButton(text="Готовность к запуску", callback_data="owner:preflight"),
+         InlineKeyboardButton(text="Оформление", callback_data="owner:visual")],
     ]))
 
 
@@ -1268,6 +1298,76 @@ def admin_number(value: str, maximum: int = 2**63 - 1) -> int | None:
     return number if 0 < number <= maximum else None
 
 
+def visual_admin_text():
+    lines=[section_title("Оформление"),"",
+           "Выбери премиум-эмодзи из Telegram и отправь его одним сообщением:",
+           "<code>/admin_emoji welcome</code> + эмодзи после пробела.",
+           "Для других мест замени welcome на нужное название:", ""]
+    lines += [visual.icon(role)+" · <code>"+role+"</code>" for role in visual.ROLES]
+    lines += ["", "/admin_emoji ROLE OFF — вернуть обычный значок.",
+              "Для баннера: отправь фото с подписью /admin_banner.",
+              "/admin_banner OFF — отключить баннер.",
+              "Баннер: "+("установлен" if visual.banner_file_id() else "не установлен"),
+              "Кастомные эмодзи доступны при разрешении Telegram; при отказе используется обычный значок."]
+    return "\n".join(lines)
+
+
+@dp.message(Command("admin_emoji"))
+async def admin_emoji_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split(maxsplit=2)
+    if len(args)==1:
+        await visual.send_text(message.answer,visual_admin_text())
+        return
+    role=args[1].lower()
+    if role not in visual.ROLES or len(args)!=3:
+        await message.answer("Формат: /admin_emoji ROLE [премиум-эмодзи или OFF]. Список: /admin_emoji.")
+        return
+    if args[2].upper()=="OFF":
+        await visual.reset_emoji(message.from_user.id,role)
+        await message.answer("Обычный значок восстановлен.")
+        return
+    entities=[e for e in (message.entities or []) if e.type=="custom_emoji" and visual.valid_id(e.custom_emoji_id)]
+    if len(entities)!=1:
+        await message.answer("Отправь ровно один кастомный эмодзи после команды и названия раздела.")
+        return
+    emoji_id=entities[0].custom_emoji_id
+    try:
+        stickers=await bot.get_custom_emoji_stickers(custom_emoji_ids=[emoji_id])
+        sticker=next((item for item in stickers if item.custom_emoji_id==emoji_id and item.type=="custom_emoji"),None)
+        if sticker is None or not visual.valid_fallback(sticker.emoji):
+            await message.answer("Telegram не подтвердил этот эмодзи. Попробуй другой значок.")
+            return
+        await visual.set_emoji(message.from_user.id,role,emoji_id,sticker.emoji)
+    except Exception:
+        logger.warning("Не удалось сохранить кастомный эмодзи.")
+        await message.answer("Эмодзи не сохранён. Проверь доступность Telegram и повтори позже.")
+        return
+    await visual.send_text(message.answer,"Эмодзи сохранён: "+visual.icon(role)+" · <code>"+role+"</code>")
+
+
+@dp.message(Command("admin_banner"))
+async def admin_banner_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or message.caption or "").split()
+    if len(args)==2 and args[1].upper()=="OFF":
+        await visual.set_banner(message.from_user.id,None)
+        await message.answer("Приветственный баннер отключён.")
+        return
+    photos=message.photo or (message.reply_to_message.photo if message.reply_to_message else None)
+    if len(args)!=1 or not photos:
+        await message.answer("Отправь фото с подписью /admin_banner или ответь на фото этой командой. /admin_banner OFF — выключить.")
+        return
+    try:
+        await visual.set_banner(message.from_user.id,photos[-1].file_id)
+    except ValueError:
+        await message.answer("Фото не удалось сохранить. Попробуй другое.")
+        return
+    await message.answer("Баннер установлен. Он появится только у новых пользователей.")
+
+
 async def preflight_screen():
     state=await readiness.snapshot(vpn_service)
     def mark(ok):
@@ -1329,6 +1429,8 @@ AUDIT_LABELS = {
     "sync_failed":"Синхронизация не выполнена", "backup_ok":"Резервная копия создана",
     "backup_failed":"Ошибка копирования", "restore_check_ok":"Проверка восстановления пройдена",
     "restore_check_failed":"Ошибка проверки восстановления",
+    "emoji_set":"Эмодзи изменён", "emoji_reset":"Эмодзи сброшен",
+    "banner_set":"Баннер установлен", "banner_reset":"Баннер отключён",
 }
 
 
@@ -1752,9 +1854,9 @@ async def redeem_promo_handler(message: Message):
         await message.answer(escape(safe_error(error, "Unable to redeem this promo code. Check it or contact support.")))
         return
     # SQLite уже обновлена; VPN worker или кнопка ключа подхватит изменение.
-    await message.answer(
+    await visual.send_text(message.answer,
         section_title(tr('Промокод')) + (
-            '\n\n✓ <b>' +
+            '\n\n'+visual.icon('success')+' <b>' +
             format(result['tariff_code'], '') +
             '</b> · +' +
             format(day_label(result['days']), '') +
@@ -1785,6 +1887,9 @@ async def owner_menu_handler(callback: CallbackQuery):
         return
     action = callback.data.split(":",1)[1]
     await callback.answer()
+    if action == "visual":
+        await visual.send_text(callback.message.answer,visual_admin_text())
+        return
     if action == "preflight":
         text,kb=await preflight_screen()
         await callback.message.answer(text,reply_markup=kb)
@@ -2077,11 +2182,7 @@ async def server_confirm_handler(callback: CallbackQuery):
         link = await vpn_service.select_server(callback.from_user.id, id_)
         if not link:
             raise XUIError("Нет активной подписки.")
-        text = (section_title(tr('VPN-ключ')) + (
-            format(tr('\n\n✓ <b>Ключ готов</b>\n\n<code>'), '') +
-            format(escape(link), '') +
-            format(tr('</code>\n\nИмпортируй его в VPN-приложение. Не передавай ключ другим.'), '')
-        ))
+        text=key_ready_text(link)
     except XUIError as exc:
         # Only adapter/service-generated safe errors, no raw panel payload.
         text = section_title(tr('Серверы')) + (

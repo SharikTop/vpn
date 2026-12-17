@@ -2,6 +2,7 @@
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from keyboards.inline import menu_button
 from services.i18n import tr, language
+from services import visual
 
 SUPPORT_URL = "https://t.me/NordKeySupport"
 HAPP_URL = "https://happ.info/"
@@ -57,15 +58,19 @@ def screen(section):
         kb=markup([InlineKeyboardButton(text=("✓ " if active=="ru" else "")+"🇷🇺 Русский",callback_data="lang:set:ru")],
                   [InlineKeyboardButton(text=("✓ " if active=="en" else "")+"🇬🇧 English",callback_data="lang:set:en")])
     elif section == "about":
-        text=heading("О NordKey","About NordKey")+tr(
-            "\n\n<i>Приватность без границ</i>\n\nNordKey — VPN-сервис на базе VLESS + REALITY. Управляй доступом, сроком и настройками подключения прямо в Telegram.\n\n"
-            "<b>Возможности</b>\n• Пробный START: 30 дней, 10 ГБ, 1 IP.\n• Платные тарифы: безлимитный трафик, больше одновременных IP.\n"
-            "• Выбор доступной локации согласно тарифу.\n• Подключение на Android, iOS, Windows и macOS.\n\n"
-            "<i>Платёжная система пока не подключена. Доступность серверов зависит от текущей конфигурации.</i>\n\nВерсия бота: <b>2.9</b>",
-            "\n\n<i>Privacy without borders</i>\n\nNordKey is a VPN service based on VLESS + REALITY. Manage your access, expiry and connection settings right in Telegram.\n\n"
-            "<b>Features</b>\n• START trial: 30 days, 10 GB, 1 IP.\n• Paid plans: unlimited traffic, more simultaneous IPs.\n"
-            "• Choose available locations according to your plan.\n• Connect on Android, iOS, Windows and macOS.\n\n"
-            "<i>Online payments are not connected yet. Server availability depends on the current configuration.</i>\n\nBot version: <b>2.9</b>")
+        text=("<b>NORDKEY</b>  "+visual.icon("welcome")+"\n"+
+              tr("<i>Твой интернет. Твои правила.</i>","<i>Your internet. Your rules.</i>")+"\n\n"+
+              tr("NordKey — VPN на базе VLESS + REALITY. Управляй своим доступом прямо в Telegram.",
+                 "NordKey is a VPN based on VLESS + REALITY. Manage your access directly in Telegram.")+
+              "\n\n<b>"+tr("Возможности","Features")+"</b>\n"+
+              visual.icon("shield")+" "+tr("Защищённое VPN-подключение","Encrypted VPN connection")+"\n"+
+              visual.icon("globe")+" "+tr("Выбор доступных локаций","Choose available locations")+"\n"+
+              visual.icon("key")+" "+tr("Ключ для совместимых приложений","Key for compatible apps")+"\n"+
+              visual.icon("support")+" "+tr("Поддержка @NordKeySupport","Support @NordKeySupport")+"\n\n"+
+              "<blockquote>"+visual.icon("start")+" "+tr("<b>START — пробный доступ</b>","<b>START — trial access</b>")+
+              "\n"+tr("30 дней · 10 ГБ · 1 IP","30 days · 10 GB · 1 IP")+"</blockquote>\n\n"+
+              tr("<i>NordKey · 2.9.1\nПредрелиз. Онлайн-оплата недоступна.</i>",
+                 "<i>NordKey · 2.9.1\nPre-release. Online payments unavailable.</i>"))
         kb=markup([button("Тарифы","Plans","tariff:list"),button("Помощь","Help","menu:help")],
                   [button("Документы сервиса","Service documents","menu:documents")],[support_button()])
     elif section=="documents":
