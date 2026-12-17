@@ -330,3 +330,26 @@ async def debit_test_balance(owner, uid, amount, action_id):
         await db.write_admin_audit(conn,owner,"test_debit",str(uid),amount)
         await conn.commit()
         return True
+
+
+async def make_encrypted_export():
+    from services import encrypted_backup
+    async with _backup_lock:
+        if encrypted_backup.key_status() != "ready":
+            raise ValueError("Backup key not ready")
+        # Private transient snapshot; normal scheduled backups are unchanged.
+        def work():
+            with tempfile.TemporaryDirectory(prefix=".export-source-", dir=db.DATA_DIR) as temporary:
+                source = backup_database(db.DB_PATH, Path(temporary))
+                return encrypted_backup.create(source, db.DATA_DIR / "exports")
+        return await asyncio.to_thread(work)
+
+
+async def check_encrypted_export():
+    from services import encrypted_backup
+    async with _backup_lock:
+        files = encrypted_backup.exports(db.DATA_DIR / "exports")
+        if not files:
+            raise FileNotFoundError("No encrypted export")
+        _, result, digest = await asyncio.to_thread(encrypted_backup.verified_data, files[0])
+        return files[0], result, digest

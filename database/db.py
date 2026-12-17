@@ -53,7 +53,8 @@ AUDIT_ACTIONS = frozenset({
     "promo_create", "promo_disable", "server_on", "server_off",
     "broadcast_draft", "broadcast_queue", "finance_income", "finance_expense", "finance_void",
     "sync_ok", "sync_failed", "backup_ok", "backup_failed", "restore_check_ok", "restore_check_failed",
-    "emoji_set", "emoji_reset", "banner_set", "banner_reset"
+    "emoji_set", "emoji_reset", "banner_set", "banner_reset",
+    "export_ok", "export_failed", "export_check_ok", "export_check_failed", "offsite_confirm", "vpn_confirm"
 })
 
 

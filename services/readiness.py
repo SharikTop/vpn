@@ -32,3 +32,28 @@ async def snapshot(vpn):
             "restore":last,"panels":panels,"pending":pending,
             "private_db":security.private_file_status(db.DB_PATH,0o600),
             "private_dir":security.private_file_status(db.DATA_DIR,0o700)}
+
+
+async def launch_checks():
+    from services import encrypted_backup
+    async with db.db_connection() as conn:
+        async with conn.execute("PRAGMA quick_check") as cur:
+            integrity = (await cur.fetchall()) == [("ok",)]
+        async with conn.execute("PRAGMA foreign_key_check") as cur:
+            foreign_keys = await cur.fetchone() is None
+        async with conn.execute("SELECT COUNT(*) FROM users WHERE balance<0") as cur:
+            negative = (await cur.fetchone())[0]
+        async with conn.execute("""SELECT COUNT(*) FROM (
+            SELECT telegram_id FROM subscriptions WHERE status='active' AND expires_at>?
+            GROUP BY telegram_id HAVING COUNT(*)>1)""", (db.get_current_time(),)) as cur:
+            duplicates = (await cur.fetchone())[0]
+        attestations = {}
+        for action in ("offsite_confirm", "vpn_confirm"):
+            async with conn.execute("""SELECT target,created_at FROM admin_audit
+                WHERE action=? AND owner_id=? ORDER BY id DESC LIMIT 1""",
+                (action,security.configured_owner())) as cur:
+                attestations[action] = await cur.fetchone()
+    files = encrypted_backup.exports(db.DATA_DIR / "exports")
+    latest = files[0].name if files else None
+    return {"integrity":integrity and foreign_keys, "negative":negative, "duplicates":duplicates,
+            "key":encrypted_backup.key_status(), "latest":latest, "attestations":attestations}

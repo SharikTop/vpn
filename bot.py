@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance, security, readiness, visual
+from services import info, monitoring, finance, security, readiness, visual, encrypted_backup
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -1192,6 +1192,9 @@ async def admin_handler(message: Message):
         "/admin_broadcast ALL ТЕКСТ — предпросмотр рассылки",
         "/admin_broadcast_status ID — отчёт",
         "/admin_backup — локальная резервная копия",
+        "/admin_export_backup CONFIRM — зашифрованный экспорт",
+        "/admin_export_check CONFIRM — проверка экспорта",
+        "/admin_launch_confirm BACKUP/VPN CONFIRM — ручная отметка проверки",
         "/admin_referrals — сводка приглашений",
         "/admin_status — состояние сервиса",
         "/admin_finance — финансовая аналитика",
@@ -1370,6 +1373,7 @@ async def admin_banner_handler(message: Message):
 
 async def preflight_screen():
     state=await readiness.snapshot(vpn_service)
+    launch=await readiness.launch_checks()
     def mark(ok):
         return "✓" if ok else "⚠️"
     lines=[section_title("Готовность к запуску"),"",
@@ -1397,10 +1401,17 @@ async def preflight_screen():
                      (" · ⚠️ HTTP" if item["http"] else ""))
     if state["pending"] is not None:
         lines.append(f"Ожидают синхронизации: {state['pending']}")
-    lines += ["", "<b>До коммерческого запуска</b>",
+    labels={"ready":"настроен","missing":"не задан","invalid":"неверный формат","dependency":"нет библиотеки"}
+    lines += ["", "<b>Контроль перед запуском</b>",
+              f"{mark(launch['integrity'])} Целостность рабочей БД",
+              f"{mark(not launch['negative'] and not launch['duplicates'])} Отрицательные балансы: {launch['negative']} · дубли подписок: {launch['duplicates']}",
+              f"{mark(launch['key']=='ready')} Ключ экспорта: {labels[launch['key']]}",
+              "Локальный зашифрованный экспорт: "+escape(launch['latest'] or "нет"),
+              "Внешняя копия (отметка владельца): "+(" · ".join(map(escape, launch['attestations']['offsite_confirm'])) if launch['attestations']['offsite_confirm'] else "не подтверждена"),
+              "VPN на устройстве (отметка владельца): "+(escape(launch['attestations']['vpn_confirm'][1]) if launch['attestations']['vpn_confirm'] else "не подтверждён"),
+              "", "<b>До коммерческого запуска</b>",
               "⚠️ Утвердить документы и сведения об операторе",
-              "⚠️ Проверить VPN с реального устройства и пропускную способность",
-              "⚠️ Настроить внешнюю защищённую резервную копию",
+              "Повторять реальные тесты VPN и проверку внешней копии после изменений.",
               "⚠️ Платёжная система отключена",
               "<i>Это техническая сводка, не автоматический допуск к продажам.</i>"]
     kb=InlineKeyboardMarkup(inline_keyboard=[
@@ -1429,6 +1440,9 @@ AUDIT_LABELS = {
     "sync_failed":"Синхронизация не выполнена", "backup_ok":"Резервная копия создана",
     "backup_failed":"Ошибка копирования", "restore_check_ok":"Проверка восстановления пройдена",
     "restore_check_failed":"Ошибка проверки восстановления",
+    "export_ok":"Зашифрованный экспорт", "export_failed":"Ошибка экспорта",
+    "export_check_ok":"Экспорт проверен", "export_check_failed":"Ошибка проверки экспорта",
+    "offsite_confirm":"Владелец подтвердил внешнюю копию", "vpn_confirm":"Владелец подтвердил тест VPN",
     "emoji_set":"Эмодзи изменён", "emoji_reset":"Эмодзи сброшен",
     "banner_set":"Баннер установлен", "banner_reset":"Баннер отключён",
 }
@@ -1483,7 +1497,7 @@ async def security_screen():
            f"Резервные копии: {len(copies)}",
            "Последняя проверка восстановления: "+(("пройдена" if last[0]=="restore_check_ok" else "ошибка")+" · "+escape(last[1]) if last else "ещё не проводилась"),
            "", "Команды: /admin_backup и /admin_restore_check CONFIRM",
-           "<i>Копии локальные и не зашифрованы. Проверка не восстанавливает рабочую базу и не обращается к VPN. Журнал не защищён от изменения человеком с доступом к серверу.</i>"]
+           "<i>Ежедневные локальные копии не зашифрованы. Для выгрузки используй /admin_export_backup CONFIRM. Проверка не восстанавливает рабочую базу и не обращается к VPN. Журнал не защищён от изменения человеком с доступом к серверу.</i>"]
     return "\n".join(lines),InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Журнал действий",callback_data="owner:audit:1")]])
 
@@ -1514,6 +1528,61 @@ async def external_audit(message,action,target=""):
     except Exception:
         logger.warning("Внешнее действие завершилось, но журнал недоступен.")
         await message.answer("⚠️ Запись в журнале не подтверждена. Проверь состояние операции.")
+
+
+@dp.message(Command("admin_export_backup", "admin_export_check"))
+async def admin_export_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    if len(args)!=2 or args[1]!="CONFIRM":
+        await message.answer("Команды: /admin_export_backup CONFIRM или /admin_export_check CONFIRM.")
+        return
+    if encrypted_backup.key_status()!="ready":
+        await message.answer("Ключ экспорта не настроен или недоступна библиотека. Проверь NORDKEY_BACKUP_KEY в окружении. Не присылай ключ в Telegram.")
+        return
+    checking=args[0].split("@")[0]=="/admin_export_check"
+    action="export_check" if checking else "export"
+    try:
+        if checking:
+            path, _, digest=await ops.check_encrypted_export()
+        else:
+            path, digest=await ops.make_encrypted_export()
+    except Exception:
+        await external_audit(message,action+"_failed")
+        await message.answer("❌ Экспорт не выполнен или не прошёл проверку. Проверь ключ, целостность базы, свободное место и лимит 16 МиБ. Рабочая база не изменена.")
+        return
+    await external_audit(message,action+"_ok",path.name.split(".")[0])
+    await message.answer("✓ Зашифрованная копия проверена.\n"
+                         f"<code>data/exports/{escape(path.name)}</code>\n"
+                         f"SHA-256: <code>{digest}</code>\n\n"
+                         "Выгрузи файл через BotHost на доверенное отдельное устройство. Ключ храни отдельно. "
+                         "После независимой проверки выгруженной копии: /admin_launch_confirm BACKUP CONFIRM.")
+
+
+@dp.message(Command("admin_launch_confirm"))
+async def admin_launch_confirm_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args=(message.text or "").split()
+    if len(args)!=3 or args[1] not in {"BACKUP","VPN"} or args[2]!="CONFIRM":
+        await message.answer("Формат: /admin_launch_confirm BACKUP CONFIRM (выгрузка и независимая проверка последнего экспорта) или /admin_launch_confirm VPN CONFIRM (реальный тест на своём устройстве).")
+        return
+    if args[1]=="BACKUP":
+        try:
+            path, _, _=await ops.check_encrypted_export()
+        except Exception:
+            await message.answer("Нет проверенного последнего экспорта. Сначала /admin_export_backup CONFIRM.")
+            return
+        action,target="offsite_confirm",path.name.split(".")[0]
+    else:
+        action,target="vpn_confirm",""
+    try:
+        await ops.db.record_admin_audit(message.from_user.id,action,target)
+    except Exception:
+        await message.answer("Отметку не удалось сохранить.")
+        return
+    await message.answer("✓ Отметка владельца сохранена. Бот не проверяет внешнее хранилище и устройство напрямую. /admin_preflight")
 
 
 @dp.message(Command("admin_restore_check"))
@@ -1942,7 +2011,7 @@ async def owner_menu_handler(callback: CallbackQuery):
         files = security.backup_files(ops.db.DB_PATH.parent / "backups")
         latest = escape(files[0].name) if files else "ещё нет"
         text = (section_title("Копии") + f"\n\nЛокальных копий: {len(files)}\nПоследняя: {latest}"
-                "\nЕжедневно, до 7 копий на диске бота.\n/admin_backup — создать сейчас.\n/admin_restore_check CONFIRM — проверить восстановление.")
+                "\nЕжедневно, до 7 копий на диске бота.\n/admin_backup — создать сейчас.\n/admin_restore_check CONFIRM — проверить восстановление.\n/admin_export_backup CONFIRM — экспорт в data/exports.\n/admin_export_check CONFIRM — проверка экспорта.\n/admin_launch_confirm BACKUP CONFIRM — после проверки выгруженной копии.")
     elif action == "status":
         text = await admin_status_text()
     elif action == "maintenance":
