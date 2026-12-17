@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 from database import db
-from services import stars_demo as demo, stars_demo_ui as ui
+from services import stars, stars_demo as demo, stars_demo_ui as ui
 
 
 class DemoTest(unittest.IsolatedAsyncioTestCase):
@@ -33,7 +33,7 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_purchase_replay_extension_refund_reset_live_unchanged(self):
         token,price=await demo.order(123,"STANDARD")
-        self.assertEqual(price,1)
+        self.assertEqual(price,200)
         results=await asyncio.gather(*(demo.simulate_payment(123,token) for _ in range(5)))
         self.assertEqual(sum(not x["duplicate"] for x in results),1)
         self.assertEqual(len({x["id"] for x in results}),1)
@@ -52,7 +52,7 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await demo.simulate_payment(123,token)
         p,price=await demo.order(123,"PREMIUM")
-        self.assertEqual(price,5)
+        self.assertEqual(price,1000)
         await demo.simulate_payment(123,p)
         self.assertEqual((await demo.dashboard(123))[0][0],"PREMIUM")
         self.assert_live_unchanged()
@@ -130,7 +130,33 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(c.answer.call_args.kwargs["show_alert"],True)
             self.assertFalse(demo.path().exists())
             m=msg(123)
+            await bot.admin_stars_status(m)
+            status=m.answer.call_args.args[0]
+            self.assertIn("STANDARD — <b>200 ⭐</b>",status)
+            self.assertIn("PREMIUM — <b>1000 ⭐</b>",status)
+            self.assertIn("Рабочие онлайн-платежи: отключены",status)
             await bot.admin_stars_demo_handler(m)
             self.assertIn("ДЕМО",m.answer.call_args.args[0])
             self.assertTrue(demo.path().exists())
             self.assert_live_unchanged()
+
+    async def test_price_upgrade_keeps_old_history_and_cancels_stale_demo(self):
+        with patch.object(stars,"STARS_PRICES",{"STANDARD":1,"PREMIUM":5}):
+            historic,_=await demo.order(123,"STANDARD")
+            old=await demo.simulate_payment(123,historic)
+            pending,_=await demo.order(123,"STANDARD")
+        text,kb=await ui.dashboard(123)
+        self.assertIn("STANDARD · 200 ⭐",kb.inline_keyboard[0][0].text)
+        self.assertIn("PREMIUM · 1000 ⭐",kb.inline_keyboard[1][0].text)
+        with self.assertRaises(ValueError):
+            await demo.simulate_payment(123,pending)
+        duplicate=await demo.simulate_payment(123,historic)
+        self.assertEqual(duplicate["id"],old["id"])
+        self.assertTrue(duplicate["duplicate"])
+        self.assertEqual((await demo.history(123))[0][1],1)
+        token,price=await demo.order(123,"STANDARD")
+        self.assertEqual(price,200)
+        result=await demo.simulate_payment(123,token)
+        self.assertEqual(result["end"],db.get_datetime_after_days(30,old["end"]))
+        self.assertEqual([r[1] for r in await demo.history(123)],[200,1])
+        self.assert_live_unchanged()

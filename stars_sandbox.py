@@ -35,7 +35,7 @@ def allowed(event):
 def plans():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"{plan} · {price} тест. ⭐ / 30 дней",callback_data=f"stars:{plan}")]
-        for plan,price in stars.TEST_PRICES.items()
+        for plan,price in stars.STARS_PRICES.items()
     ])
 
 

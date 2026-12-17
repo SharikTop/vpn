@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui
+from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui, stars
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -1437,7 +1437,10 @@ async def admin_stars_status(message: Message):
                              "Режим: закрытая демонстрация для владельца.\n"
                              "Рабочие онлайн-платежи: отключены.\n"
                              "Демо-XTR не связаны с балансами ₽ и текущими VPN-ключами.\n"
-                             "Отдельный тестовый бот сохранён. Реальные продажи — после проверки и утверждения цен.",
+                             "Согласованный прайс (30 дней):\n"
+                             f"STANDARD — <b>{stars.STARS_PRICES['STANDARD']} ⭐</b>\n"
+                             f"PREMIUM — <b>{stars.STARS_PRICES['PREMIUM']} ⭐</b>\n\n"
+                             "Отдельный тестовый бот сохранён. Реальные продажи — после проверки условий и платёжного протокола.",
                              reply_markup=stars_demo_ui.kb([stars_demo_ui.btn("Открыть демо ⭐","home")]))
 
 

@@ -6,10 +6,13 @@ All grants and receipts are committed in the same SQLite transaction.
 """
 import re
 import uuid
+from types import MappingProxyType
 from datetime import datetime, timedelta
 from database import db
 
-TEST_PRICES = {"STANDARD": 1, "PREMIUM": 5}
+# Owner-approved prices, in integer XTR for exactly 30 days.
+# Production checkout remains disabled.
+STARS_PRICES = MappingProxyType({"STANDARD": 200, "PREMIUM": 1000})
 PAYLOAD_PREFIX = "nk_stars_test_"
 
 
@@ -45,6 +48,15 @@ async def init(*, connect=None):
             created_at TEXT NOT NULL
         );
         """)
+        # Cancel obsolete unpaid test/demo offers; historical completed charges
+        # and amounts are immutable. A late successful Telegram TEST payment
+        # for a cancelled order is recorded as needs_refund, not silently lost.
+        pairs = tuple(STARS_PRICES.items())
+        valid = " OR ".join("(tariff_code=? AND amount=?)" for _ in pairs)
+        await c.execute(
+            "UPDATE stars_orders SET state='cancelled' WHERE state IN ('pending','approved') AND NOT ("+valid+")",
+            tuple(value for pair in pairs for value in pair),
+        )
         await c.commit()
 
 
@@ -60,7 +72,7 @@ def decode(payload):
 
 
 async def create_order(uid, plan, *, connect=None):
-    if plan not in TEST_PRICES:
+    if plan not in STARS_PRICES:
         raise ValueError("Недоступный тестовый тариф.")
     now=db.get_current_time()
     async with (connect or db.db_connection)() as c:
@@ -76,7 +88,7 @@ async def create_order(uid, plan, *, connect=None):
         if quote["tariff"]["duration_days"]!=30:
             raise ValueError("Тест доступен только для периода 30 дней.")
         encoded=db._encode_quote(quote)
-        price=TEST_PRICES[plan]
+        price=STARS_PRICES[plan]
         await c.execute("UPDATE stars_orders SET state='cancelled' WHERE telegram_id=? AND state='pending'",(uid,))
         token=uuid.uuid4().hex
         expires=(datetime.fromisoformat(now)+timedelta(minutes=10)).isoformat(timespec="seconds")
@@ -93,7 +105,7 @@ async def approve(uid,payload,amount,currency,checkout_id, *, connect=None):
     async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
         row=await _one(c,"SELECT telegram_id,tariff_code,amount,quote,state,expires_at,checkout_id FROM stars_orders WHERE token=?",(token,))
-        if not row or row[0]!=uid or row[2]!=amount or row[5]<=now:
+        if not row or row[0]!=uid or row[2]!=amount or row[5]<=now or STARS_PRICES.get(row[1])!=amount:
             return False
         if await db.maintenance_enabled(c):
             return False
@@ -107,7 +119,7 @@ async def approve(uid,payload,amount,currency,checkout_id, *, connect=None):
             quote=await db._purchase_quote(c,uid,row[1],now)
         except ValueError:
             return False
-        if db._encode_quote(quote)!=row[3] or TEST_PRICES.get(row[1])!=amount:
+        if db._encode_quote(quote)!=row[3] or STARS_PRICES.get(row[1])!=amount:
             return False
         expires=(datetime.fromisoformat(now)+timedelta(minutes=30)).isoformat(timespec="seconds")
         await c.execute("UPDATE stars_orders SET state='approved',checkout_id=?,expires_at=? WHERE token=?",(checkout_id,expires,token))
@@ -135,7 +147,7 @@ async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect
         if not blocked and row and row[0]==uid and row[2]==amount and row[4]=="approved" and row[5]>now and not recurring and not await db.maintenance_enabled(c):
             try:
                 candidate=await db._purchase_quote(c,uid,row[1],now)
-                if db._encode_quote(candidate)==row[3] and TEST_PRICES.get(row[1])==amount:
+                if db._encode_quote(candidate)==row[3] and STARS_PRICES.get(row[1])==amount:
                     quote=candidate
             except ValueError:
                 pass

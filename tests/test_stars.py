@@ -38,14 +38,14 @@ class StarsTest(unittest.IsolatedAsyncioTestCase):
         async with db.db_connection() as c:
             self.assertEqual((await (await c.execute("SELECT COUNT(*) FROM subscription_periods")).fetchone())[0],1)
             self.assertEqual((await (await c.execute("SELECT COUNT(*) FROM transactions")).fetchone())[0],0)
-        self.assertEqual((await stars.totals())[0],("granted",1,1))
+        self.assertEqual((await stars.totals())[0],("granted",1,200))
 
     async def test_checks_and_multiple_invoices(self):
         payload,amount=await stars.create_order(123,"PREMIUM")
         for uid,price,currency in ((456,amount,"XTR"),(123,amount+1,"XTR"),(123,amount,"RUB")):
             self.assertFalse(await stars.approve(uid,payload,price,currency,"bad"))
         new,amount=await stars.create_order(123,"STANDARD")
-        self.assertFalse(await stars.approve(123,payload,5,"XTR","old"))
+        self.assertFalse(await stars.approve(123,payload,1000,"XTR","old"))
         self.assertTrue(await stars.approve(123,new,amount,"XTR","first"))
         self.assertTrue(await stars.approve(123,new,amount,"XTR","first"))
         self.assertFalse(await stars.approve(123,new,amount,"XTR","different"))
@@ -113,7 +113,7 @@ class StarsTest(unittest.IsolatedAsyncioTestCase):
             await sandbox.invoice(cb,bot)
             self.assertEqual(bot.send_invoice.call_args.kwargs["currency"],"XTR")
             self.assertEqual(bot.send_invoice.call_args.kwargs["provider_token"],"")
-            self.assertEqual(bot.send_invoice.call_args.kwargs["prices"][0].amount,1)
+            self.assertEqual(bot.send_invoice.call_args.kwargs["prices"][0].amount,200)
             q=SimpleNamespace(from_user=SimpleNamespace(id=456),answer=AsyncMock())
             await sandbox.checkout(q)
             self.assertEqual(q.answer.call_args.kwargs["ok"],False)
@@ -133,3 +133,35 @@ class StarsTest(unittest.IsolatedAsyncioTestCase):
         result=await stars.receive(123,p,a,"XTR","late")
         self.assertEqual(result["state"],"needs_refund")
         self.assertIsNone(await db.get_active_subscription(123))
+
+    async def test_old_prices_cancelled_and_paid_receipt_preserved(self):
+        with patch.object(stars,"STARS_PRICES",{"STANDARD":1,"PREMIUM":5}):
+            p,a=await self.order()
+            first=await stars.receive(123,p,a,"XTR","historic")
+            approved,old_amount=await self.order(qid="old-approved")
+            pending,_=await stars.create_order(456,"PREMIUM")
+        await stars.init()
+        self.assertFalse(await stars.approve(123,approved,old_amount,"XTR","old-approved"))
+        self.assertFalse(await stars.approve(456,pending,5,"XTR","old-pending"))
+        repeated=await stars.receive(123,p,a,"XTR","historic")
+        self.assertTrue(repeated["duplicate"])
+        self.assertEqual(repeated["id"],first["id"])
+        self.assertEqual((await stars.history(123))[0][1],1)
+        self.assertEqual((await db.get_active_subscription(123))["expires_at"],first["end"])
+        new,new_amount=await stars.create_order(123,"STANDARD")
+        self.assertEqual(new_amount,200)
+        self.assertTrue(await stars.approve(123,new,200,"XTR","new-approved"))
+        self.assertFalse(await stars.approve(123,new,1,"XTR","wrong-amount"))
+        late=await stars.receive(123,approved,1,"XTR","late-old")
+        self.assertEqual(late["state"],"needs_refund")
+        self.assertEqual((await db.get_active_subscription(123))["expires_at"],first["end"])
+
+    async def test_approved_prices_exact(self):
+        self.assertEqual(dict(stars.STARS_PRICES),{"STANDARD":200,"PREMIUM":1000})
+        p,a=await self.order("PREMIUM")
+        self.assertEqual(a,1000)
+        self.assertFalse(await stars.approve(123,p,999,"XTR","checkout"))
+        granted=await stars.receive(123,p,a,"XTR","premium")
+        self.assertEqual(granted["state"],"granted")
+        self.assertEqual((await stars.history(123))[0][1],1000)
+        self.assertEqual((await db.get_active_subscription(123))["tariff_code"],"PREMIUM")

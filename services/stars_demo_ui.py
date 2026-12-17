@@ -36,9 +36,9 @@ async def dashboard(uid):
            f"Оплачено (демо): {granted[0]} · {granted[1]} XTR",
            f"Возвращено (демо): {refunded[0]+review[0]} · {refunded[1]+review[1]} XTR",
            f"Требуют проверки: {pending}","",
-           "Выбери тестовый тариф:"]
+           "Выбери тариф по согласованному прайсу (30 дней):"]
     return "\n".join(lines),kb(
-        *[[btn(f"{plan} · {price} ⭐ (демо)",f"plan:{plan}")] for plan,price in stars.TEST_PRICES.items()],
+        *[[btn(f"{plan} · {price} ⭐ (демо)",f"plan:{plan}")] for plan,price in stars.STARS_PRICES.items()],
         [btn("История демо-платежей","history"),btn("Обновить","home")],
         [btn("Сбросить демо","reset")],
     )
