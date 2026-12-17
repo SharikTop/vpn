@@ -118,8 +118,8 @@ def reality_link(inbound: dict, client_id: str, host: str, port: int | None = No
     short_ids = reality.get("shortIds")
     if not isinstance(public_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}=?", public_key):
         raise XUIError("В inbound отсутствует корректный публичный ключ REALITY.")
-    if not isinstance(names, list) or not names or not isinstance(names[0], str) or not names[0]:
-        raise XUIError("В inbound не задан SNI.")
+    if not isinstance(names, list) or not names or not isinstance(names[0], str) or not names[0] or any(ch.isspace() for ch in names[0]):
+        raise XUIError("В inbound не задан корректный SNI (без пробелов).")
     if not isinstance(short_ids, list) or not short_ids or not isinstance(short_ids[0], str) or not re.fullmatch(r"(?:[a-fA-F0-9]{2}){0,8}", short_ids[0]):
         raise XUIError("В inbound нет корректного Short ID.")
     try:

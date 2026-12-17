@@ -401,6 +401,18 @@ async def init_db() -> None:
             ON vpn_clients (telegram_id, enabled)
         """)
 
+        # История сервисных уведомлений: продление создаёт новый ключ expiry.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS subscription_notices (
+                subscription_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                stage TEXT NOT NULL CHECK (stage IN ('3d', '1d', 'expired')),
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY (subscription_id, expires_at, stage),
+                FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+            )
+        """)
+
         # ----------------------------------
         # ДОБАВЛЕНИЕ СТАРТОВЫХ ТАРИФОВ
         # ----------------------------------
@@ -1686,3 +1698,69 @@ async def get_vpn_pending_users(inbounds: dict[str, int]) -> list[int]:
             ):
                 pending.append(uid)
         return pending
+
+
+async def get_admin_stats() -> dict:
+    """Сводка без персональных данных или ключей."""
+    now = get_current_time()
+    async with db_connection() as conn:
+        async def scalar(sql, params=()):
+            cursor = await conn.execute(sql, params)
+            return (await cursor.fetchone())[0]
+        cursor = await conn.execute("""
+            SELECT tariff_code, COUNT(*) FROM subscriptions
+            WHERE status = 'active' AND expires_at > ?
+            GROUP BY tariff_code
+        """, (now,))
+        active = dict(await cursor.fetchall())
+        return {
+            "users": await scalar("SELECT COUNT(*) FROM users"),
+            "active": active,
+            "expired": await scalar("SELECT COUNT(*) FROM subscriptions WHERE status = 'expired' OR (status = 'active' AND expires_at <= ?)", (now,)),
+            "vpn_enabled": await scalar("SELECT COUNT(*) FROM vpn_clients WHERE enabled = 1"),
+        }
+
+
+async def get_due_subscription_notices(limit: int = 50) -> list[dict]:
+    """Только ближайшие сроки и недавнее истечение, без рассылки старых событий."""
+    now = get_current_time()
+    yesterday = get_datetime_after_days(-1, now)
+    tomorrow = get_datetime_after_days(1, now)
+    in_three_days = get_datetime_after_days(3, now)
+    async with db_connection() as conn:
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute("""
+            WITH due AS (
+                SELECT id AS subscription_id, telegram_id, tariff_code, expires_at,
+                    CASE WHEN expires_at <= ? THEN 'expired'
+                         WHEN expires_at <= ? THEN '1d' ELSE '3d' END AS stage
+                FROM subscriptions
+                WHERE status = 'active' AND expires_at > ? AND expires_at <= ?
+            )
+            SELECT * FROM due d
+            WHERE NOT EXISTS (
+                SELECT 1 FROM subscription_notices n
+                WHERE n.subscription_id=d.subscription_id AND n.expires_at=d.expires_at
+                  AND n.stage=d.stage
+            )
+            ORDER BY expires_at, subscription_id LIMIT ?
+        """, (now, tomorrow, yesterday, in_three_days, limit))
+        return [dict(row) for row in await cursor.fetchall()]
+
+
+async def notice_is_current(notice: dict) -> bool:
+    async with db_connection() as conn:
+        cursor = await conn.execute("""
+            SELECT 1 FROM subscriptions
+            WHERE id=? AND telegram_id=? AND status='active' AND expires_at=?
+        """, (notice["subscription_id"], notice["telegram_id"], notice["expires_at"]))
+        return await cursor.fetchone() is not None
+
+
+async def save_subscription_notice(notice: dict) -> None:
+    async with db_connection() as conn:
+        await conn.execute("""
+            INSERT OR IGNORE INTO subscription_notices (subscription_id, expires_at, stage, sent_at)
+            VALUES (?, ?, ?, ?)
+        """, (notice["subscription_id"], notice["expires_at"], notice["stage"], get_current_time()))
+        await conn.commit()

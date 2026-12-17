@@ -240,6 +240,84 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
             await bot.show_vpn_key(callback)
             callback.message.edit_text.assert_not_awaited()
 
+    async def test_start_concurrent_expiry_and_paid_upgrade_dates(self):
+        results = await asyncio.gather(
+            db.purchase_tariff(123, "START"),
+            db.purchase_tariff(123, "START"), return_exceptions=True
+        )
+        self.assertEqual(sum(isinstance(r, dict) for r in results), 1)
+        self.assertEqual(sum(isinstance(r, db.StartAlreadyUsedError) for r in results), 1)
+        self.now += timedelta(days=5)
+        first = await db.purchase_tariff(123, "STANDARD")
+        self.assertEqual(datetime.fromisoformat(first["expires_at"]), self.now + timedelta(days=30))
+        extended = await db.purchase_tariff(123, "STANDARD")
+        self.assertEqual(datetime.fromisoformat(extended["expires_at"]), self.now + timedelta(days=60))
+        self.now += timedelta(days=60)
+        self.assertIsNone(await db.get_active_subscription(123))
+        with self.assertRaises(db.StartAlreadyUsedError):
+            await db.purchase_tariff(123, "START")
+
+    async def test_notices_deduplicate_and_expire(self):
+        from services.notices import send_due_notices
+        sender = SimpleNamespace(send_message=AsyncMock())
+        await db.purchase_tariff(123, "START")
+        self.assertEqual(await send_due_notices(sender, pause=0), 0)
+        self.now += timedelta(days=27)
+        self.assertEqual(await send_due_notices(sender, pause=0), 1)
+        self.assertEqual(await send_due_notices(sender, pause=0), 0)
+        self.now += timedelta(days=2)
+        self.assertEqual(await send_due_notices(sender, pause=0), 1)
+        self.assertEqual(await send_due_notices(sender, pause=0), 0)
+        self.now += timedelta(days=1)
+        self.assertEqual(await send_due_notices(sender, pause=0), 1)
+        self.assertEqual(await send_due_notices(sender, pause=0), 0)
+        self.assertEqual(sender.send_message.await_count, 3)
+        self.assertIsNone(await db.get_active_subscription(123))
+
+    async def test_notice_renewal_skips_old_expiry(self):
+        from services.notices import send_due_notices
+        sender = SimpleNamespace(send_message=AsyncMock())
+        await db.purchase_tariff(123, "STANDARD")
+        self.now += timedelta(days=27)
+        old = (await db.get_due_subscription_notices())[0]
+        self.assertEqual(await send_due_notices(sender, pause=0), 1)
+        await db.purchase_tariff(123, "STANDARD")
+        self.assertFalse(await db.notice_is_current(old))
+        self.now += timedelta(days=3)
+        self.assertEqual(await send_due_notices(sender, pause=0), 0)
+        self.now += timedelta(days=27)
+        self.assertEqual(await send_due_notices(sender, pause=0), 1)
+
+    async def test_admin_only_owner_in_private_chat(self):
+        with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"}):
+            import bot
+        await db.purchase_tariff(123, "START")
+        stats = await db.get_admin_stats()
+        self.assertEqual(stats["users"], 1)
+        self.assertEqual(stats["active"], {"START": 1})
+        message = SimpleNamespace(from_user=SimpleNamespace(id=123),
+                                  answer=AsyncMock(), chat=SimpleNamespace(type="private"))
+        with patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"123"}):
+            await bot.admin_handler(message)
+            self.assertIn("Администрирование", message.answer.await_args.args[0])
+            self.assertIn("START: 1", message.answer.await_args.args[0])
+            message.from_user.id = 456
+            await bot.admin_handler(message)
+            self.assertEqual(message.answer.await_args.args[0], "Команда недоступна.")
+            message.answer.reset_mock()
+            message.chat.type = "group"
+            message.from_user.id = 123
+            await bot.admin_handler(message)
+            message.answer.assert_not_awaited()
+
+    async def test_reality_link_rejects_whitespace_in_sni(self):
+        inbound = MockPanel(True).inbound(1)
+        stream = json.loads(inbound["streamSettings"])
+        stream["realitySettings"]["serverNames"] = ["\twww.example.com"]
+        inbound["streamSettings"] = json.dumps(stream)
+        with self.assertRaises(XUIError):
+            reality_link(inbound, "test", "vpn.example.com")
+
 
 if __name__ == "__main__":
     unittest.main()

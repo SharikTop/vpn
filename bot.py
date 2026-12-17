@@ -31,10 +31,13 @@ from database.db import (
     StartAlreadyUsedError,
     PAID_TARIFF_CODES,
     get_vpn_clients,
+    get_admin_stats,
+    get_vpn_pending_users,
 )
 
 from services.xui import XUIConfig, XUIClient, XUIError, reality_link
 from services.vpn import VPNService
+from services.notices import notice_worker
 
 from keyboards.inline import (
     balance_keyboard,
@@ -275,9 +278,9 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
 
 TARIFF_ICONS = {"START": "◇", "STANDARD": "◆", "PREMIUM": "✦"}
 SERVER_ACCESS_LABELS = {
-    "basic": "Базовые серверы",
-    "extended": "Расширенный выбор серверов",
-    "all": "Все серверы NordKey",
+    "basic": "VPN-сервер — Нидерланды",
+    "extended": "VPN-сервер — Нидерланды",
+    "all": "VPN-сервер — Нидерланды",
 }
 
 
@@ -325,7 +328,7 @@ def get_tariffs_text(tariffs: list[dict], used_start: bool = False) -> str:
             "<blockquote>"
             f"{TARIFF_ICONS.get(code, '◇')} <b>{name}</b>\n"
             f"<b>{price}</b>  /  {day_label(tariff['duration_days'])}\n"
-            f"Устройства: {tariff['device_limit']} · {tariff_traffic(tariff)}\n"
+            f"Одновременные IP: {tariff['device_limit']} · {tariff_traffic(tariff)}\n"
             f"{access}{suffix}"
             "</blockquote>"
         )
@@ -349,7 +352,7 @@ def tariff_description(tariff: dict) -> str:
         f"{TARIFF_ICONS.get(code, '◇')} <b>{escape(tariff['name'])}</b>\n"
         f"<b>{format_tariff_price(tariff['price'])}</b>  /  {day_label(tariff['duration_days'])}\n\n"
         "<blockquote>"
-        f"Устройства  {tariff['device_limit']}\n"
+        f"Одновременные IP  {tariff['device_limit']}\n"
         f"Трафик  {tariff_traffic(tariff)}\n"
         f"Доступ  {access}"
         "</blockquote>" + extra
@@ -838,8 +841,12 @@ async def balance_history_handler(callback: CallbackQuery):
 
 INFO_TEXTS = {
     "help": section_title("Помощь") + "\n\n"
-        "Инструкции по подключению VLESS для iOS, Android, Windows и macOS "
-        "появятся после подключения выдачи ключей.",
+        "1. Открой «Моя подписка» → «Получить VPN-ключ».\n"
+        "2. Установи клиент с поддержкой VLESS + REALITY: Happ (Android/iOS) или v2rayN (Windows/macOS).\n"
+        "3. Скопируй ключ, в приложении выбери импорт из буфера обмена.\n"
+        "4. Подключись и разреши VPN-конфигурацию, если система попросит.\n\n"
+        "Если соединение не работает, отключи другой VPN, проверь срок подписки и повтори импорт.\n"
+        "<i>Не отправляй VPN-ключ в общий чат и никому не передавай его.</i>",
     "support": section_title("Поддержка") + "\n\n"
         "Связь с оператором в разработке.",
     "language": section_title("Язык") + "\n\n"
@@ -871,6 +878,48 @@ async def remove_legacy_keyboard(message: Message):
 # ==========================================
 # ЗАПУСК ПРИЛОЖЕНИЯ
 # ==========================================
+
+def is_owner(telegram_id: int) -> bool:
+    raw = os.getenv("ADMIN_TELEGRAM_ID", "").strip()
+    return raw.isascii() and raw.isdecimal() and int(raw) > 0 and int(raw) == telegram_id
+
+
+@dp.message(Command("myid"))
+async def myid_handler(message: Message):
+    if message.chat.type == "private" and message.from_user is not None:
+        await message.answer(f"Твой Telegram ID: <code>{message.from_user.id}</code>")
+
+
+@dp.message(Command("admin"))
+async def admin_handler(message: Message):
+    if message.chat.type != "private" or message.from_user is None:
+        return
+    if not is_owner(message.from_user.id):
+        await message.answer("Команда недоступна.")
+        return
+    stats = await get_admin_stats()
+    active = stats["active"]
+    pending = (len(await get_vpn_pending_users(vpn_service.client.config.inbounds))
+               if vpn_service is not None else None)
+    backend = "Включена" if vpn_service is not None else "Отключена"
+    notifications = "Включены" if os.getenv("NOTIFICATIONS_ENABLED", "false").strip().lower() in {"1", "true", "yes"} else "Отключены"
+    lines = [
+        section_title("Администрирование"),
+        "",
+        f"Пользователи: <b>{stats['users']}</b>",
+        f"Активные подписки: <b>{sum(active.values())}</b>",
+        *[f"• {code}: {active.get(code, 0)}" for code in ("START", "STANDARD", "PREMIUM")],
+        f"Истёкшие подписки (история): {stats['expired']}",
+        "",
+        f"Ключи отмечены активными в БД: {stats['vpn_enabled']}",
+        f"Интеграция 3X-UI: {backend}",
+        f"Ожидают синхронизации: {pending if pending is not None else 'нет данных'}",
+        f"Уведомления: {notifications}",
+        "",
+        "<i>Данные SQLite; доступность VPN и фактическую нагрузку проверяй в 3X-UI.</i>",
+    ]
+    await message.answer("\n".join(lines))
+
 
 async def check_xui_connection() -> None:
     """Read-only diagnostic mode: no VPN provisioning and no secrets in logs."""
@@ -921,6 +970,7 @@ async def main():
     logger.info("Запуск NordKey...")
     await init_db()
     worker = None
+    notices_task = None
     try:
         if os.getenv("XUI_CHECK_ONLY", "false").strip().lower() in {"1", "true", "yes"}:
             logger.info("XUI CHECK: режим диагностики; выдача ключей отключена.")
@@ -933,8 +983,15 @@ async def main():
                 logger.info("Интеграция 3X-UI включена.")
             else:
                 logger.info("Интеграция 3X-UI отключена в .env.")
+        if os.getenv("NOTIFICATIONS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}:
+            notices_task = asyncio.create_task(notice_worker(bot))
+            logger.info("Уведомления о подписках NordKey включены.")
         await dp.start_polling(bot)
     finally:
+        if notices_task is not None:
+            notices_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await notices_task
         if worker is not None:
             worker.cancel()
             with suppress(asyncio.CancelledError):
