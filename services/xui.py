@@ -33,8 +33,8 @@ class XUIConfig:
     allow_http: bool = False
 
     @classmethod
-    def from_env(cls) -> XUIConfig | None:
-        if os.getenv("XUI_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
+    def from_env(cls, *, check_only: bool = False) -> XUIConfig | None:
+        if not check_only and os.getenv("XUI_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
             return None
         try:
             inbounds = {

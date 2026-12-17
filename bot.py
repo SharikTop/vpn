@@ -3,6 +3,7 @@ import asyncio
 from contextlib import suppress
 import logging
 import math
+import os
 from datetime import datetime, timezone
 from html import escape
 
@@ -32,7 +33,7 @@ from database.db import (
     get_vpn_clients,
 )
 
-from services.xui import XUIConfig, XUIClient, XUIError
+from services.xui import XUIConfig, XUIClient, XUIError, reality_link
 from services.vpn import VPNService
 
 from keyboards.inline import (
@@ -871,19 +872,67 @@ async def remove_legacy_keyboard(message: Message):
 # ЗАПУСК ПРИЛОЖЕНИЯ
 # ==========================================
 
+async def check_xui_connection() -> None:
+    """Read-only diagnostic mode: no VPN provisioning and no secrets in logs."""
+    client = None
+    try:
+        config = XUIConfig.from_env(check_only=True)
+        if config is None:
+            logger.error("XUI CHECK: отсутствует конфигурация.")
+            return
+        client = XUIClient(config)
+        passed = 0
+        for plan, inbound_id in config.inbounds.items():
+            try:
+                inbound = await client.inbound(inbound_id)
+                if inbound.get("id") != inbound_id:
+                    raise XUIError("API вернул другой inbound ID.")
+                # Validate link generation with a dummy UUID; never log the link.
+                reality_link(inbound, "00000000-0000-4000-8000-000000000000",
+                             config.public_host, config.public_ports.get(plan))
+                # Also validate the expected port (NAT may intentionally differ).
+                port = int(inbound["port"])
+                logger.info("XUI CHECK %s: OK | ID=%d | порт inbound=%d", plan, inbound_id, port)
+                passed += 1
+            except XUIError as error:
+                logger.warning("XUI CHECK %s: FAIL | ID=%d | %s", plan, inbound_id, str(error))
+            except Exception:
+                logger.warning("XUI CHECK %s: FAIL | ID=%d | неожиданный формат или ошибка.", plan, inbound_id)
+        if config.api_mode == "modern":
+            try:
+                rows = await client.request("GET", "/panel/api/clients/list")
+                if not isinstance(rows, list):
+                    raise XUIError("Неверный формат списка клиентов.")
+                logger.info("XUI CHECK clients/list: OK")
+            except XUIError as error:
+                logger.warning("XUI CHECK clients/list: FAIL | %s", str(error))
+        logger.info("XUI CHECK завершён: %d/3 inbound. Выдача ключей отключена.", passed)
+    except XUIError as error:
+        logger.warning("XUI CHECK: %s", str(error))
+    except Exception:
+        logger.warning("XUI CHECK: ошибка диагностики (без вывода секретов).")
+    finally:
+        if client is not None:
+            await client.close()
+
+
 async def main():
     global vpn_service
     logger.info("Запуск NordKey...")
     await init_db()
     worker = None
     try:
-        config = XUIConfig.from_env()
-        if config is not None:
-            vpn_service = VPNService(XUIClient(config))
-            worker = asyncio.create_task(vpn_service.worker())
-            logger.info("Интеграция 3X-UI включена.")
+        if os.getenv("XUI_CHECK_ONLY", "false").strip().lower() in {"1", "true", "yes"}:
+            logger.info("XUI CHECK: режим диагностики; выдача ключей отключена.")
+            worker = asyncio.create_task(check_xui_connection())
         else:
-            logger.info("Интеграция 3X-UI отключена в .env.")
+            config = XUIConfig.from_env()
+            if config is not None:
+                vpn_service = VPNService(XUIClient(config))
+                worker = asyncio.create_task(vpn_service.worker())
+                logger.info("Интеграция 3X-UI включена.")
+            else:
+                logger.info("Интеграция 3X-UI отключена в .env.")
         await dp.start_polling(bot)
     finally:
         if worker is not None:
