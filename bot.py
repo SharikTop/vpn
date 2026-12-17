@@ -4,6 +4,7 @@ from contextlib import suppress
 import logging
 import math
 import os
+from urllib.parse import urlencode
 from datetime import datetime, timezone
 from html import escape
 
@@ -38,6 +39,7 @@ from database.db import (
     list_promos,
     disable_promo,
     redeem_promo,
+    get_referral_summary,
     get_vpn_pending_users,
 )
 
@@ -51,6 +53,7 @@ from keyboards.inline import (
     history_keyboard,
     main_inline_keyboard,
     home_keyboard,
+    referral_keyboard,
     menu_button,
 )
 
@@ -394,15 +397,21 @@ async def get_profile_text(telegram_id: int) -> str | None:
 
 @dp.message(CommandStart())
 async def start_handler(message: Message):
+    if message.chat.type != "private" or message.from_user is None:
+        return
 
     telegram_id = message.from_user.id
     username = message.from_user.username
     first_name = message.from_user.first_name
 
+    args = (message.text or "").split(maxsplit=1)
+    payload = args[1].strip() if len(args) == 2 else ""
+    referral_token = payload.removeprefix("ref_") if payload.startswith("ref_") else None
     await register_user(
         telegram_id=telegram_id,
         username=username,
-        first_name=first_name
+        first_name=first_name,
+        referral_token=referral_token,
     )
     await show_home(message, telegram_id)
 
@@ -430,6 +439,45 @@ async def home_handler(callback: CallbackQuery):
 # ==========================================
 # КНОПКА: КУПИТЬ VPN
 # ==========================================
+
+async def referral_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    stats = await get_referral_summary(telegram_id)
+    if stats is None:
+        return section_title("Приглашения") + "\n\nСначала отправь /start.", home_keyboard()
+    me = await bot.me()
+    link = f"https://t.me/{me.username}?start=ref_{stats['token']}"
+    share = "https://t.me/share/url?" + urlencode({"url": link, "text": "Приглашаю в NordKey VPN"})
+    text = (
+        section_title("Приглашения") + "\n\n"
+        "Приглашай друзей по своей персональной ссылке.\n\n"
+        f"<blockquote>Приглашено: <b>{stats['invited']}</b>\n"
+        f"Получено бонусов: <b>{stats['rewarded']}</b>\n"
+        f"Бонусных дней: <b>{stats['reward_days']}</b></blockquote>\n\n"
+        "<b>+3 дня</b> после первой реальной покупки каждого нового друга.\n"
+        "Пока система оплаты не подключена, приглашения учитываются, но бонусы ещё не начисляются. "
+        "START, промокоды и тестовый баланс не дают реферальный бонус.\n\n"
+        "Твоя ссылка:\n"
+        f"<code>{escape(link)}</code>"
+    )
+    return text, referral_keyboard(share)
+
+
+@dp.message(Command("referral"))
+async def referral_handler(message: Message):
+    if message.chat.type != "private" or message.from_user is None:
+        return
+    text, keyboard = await referral_screen(message.from_user.id)
+    await message.answer(text, reply_markup=keyboard)
+
+
+@dp.callback_query(F.data == "profile:referral")
+async def referral_callback(callback: CallbackQuery):
+    if callback.message.chat.type != "private":
+        return
+    text, keyboard = await referral_screen(callback.from_user.id)
+    await edit_screen(callback, text, keyboard)
+    await callback.answer()
+
 
 async def tariff_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
     tariffs = await get_tariffs(active_only=True)
@@ -922,6 +970,7 @@ async def admin_handler(message: Message):
         f"Активные подписки: <b>{sum(active.values())}</b>",
         *[f"• {code}: {active.get(code, 0)}" for code in ("START", "STANDARD", "PREMIUM")],
         f"Истёкшие подписки (история): {stats['expired']}",
+        f"Реферальные регистрации: {stats['referrals']}",
         "",
         f"Ключи отмечены активными в БД: {stats['vpn_enabled']}",
         f"Интеграция 3X-UI: {backend}",

@@ -122,6 +122,32 @@ async def init_db() -> None:
             ON users (telegram_id)
         """)
 
+        # Непрозрачный токен ссылки не раскрывает Telegram ID владельца.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS referral_links (
+                telegram_id INTEGER PRIMARY KEY,
+                token TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (telegram_id) REFERENCES users(telegram_id)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS referral_invites (
+                invited_id INTEGER PRIMARY KEY,
+                inviter_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                qualified_at TEXT,
+                awarded_at TEXT,
+                reward_days INTEGER NOT NULL DEFAULT 0 CHECK(reward_days >= 0),
+                CHECK(invited_id != inviter_id),
+                FOREIGN KEY (invited_id) REFERENCES users(telegram_id),
+                FOREIGN KEY (inviter_id) REFERENCES users(telegram_id)
+            )
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_referral_inviter ON referral_invites(inviter_id)
+        """)
+
         # ----------------------------------
         # ЗАЯВКИ НА ПОПОЛНЕНИЕ
         # ----------------------------------
@@ -519,13 +545,15 @@ async def init_db() -> None:
 async def register_user(
     telegram_id: int,
     username: str | None,
-    first_name: str | None
+    first_name: str | None,
+    referral_token: str | None = None,
 ) -> bool:
-    """Регистрирует пользователя или обновляет его данные."""
+    """Привязка приглашения только при первой регистрации, атомарно."""
 
     current_time = get_current_time()
 
     async with db_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
 
         cursor = await db.execute(
             "SELECT id FROM users WHERE telegram_id = ?",
@@ -553,6 +581,15 @@ async def register_user(
                 current_time,
                 current_time
             ))
+
+            if referral_token and re.fullmatch(r"[a-f0-9]{32}", referral_token):
+                # Существующего пользователя никогда не перепривязываем.
+                await db.execute("""
+                    INSERT INTO referral_invites (invited_id, inviter_id, created_at)
+                    SELECT ?, telegram_id, ? FROM referral_links
+                    WHERE token=? AND telegram_id != ?
+                    ON CONFLICT(invited_id) DO NOTHING
+                """, (telegram_id, current_time, referral_token, telegram_id))
 
             await db.commit()
 
@@ -1753,6 +1790,7 @@ async def get_admin_stats() -> dict:
             "active": active,
             "expired": await scalar("SELECT COUNT(*) FROM subscriptions WHERE status = 'expired' OR (status = 'active' AND expires_at <= ?)", (now,)),
             "vpn_enabled": await scalar("SELECT COUNT(*) FROM vpn_clients WHERE enabled = 1"),
+            "referrals": await scalar("SELECT COUNT(*) FROM referral_invites"),
         }
 
 
@@ -1954,3 +1992,28 @@ async def redeem_promo(telegram_id: int, code: str) -> dict:
         except Exception:
             await conn.rollback()
             raise
+
+
+async def get_referral_summary(telegram_id: int) -> dict | None:
+    """Создаёт постоянную персональную ссылку и возвращает только агрегаты."""
+    async with db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        cur = await conn.execute("SELECT 1 FROM users WHERE telegram_id=?", (telegram_id,))
+        if await cur.fetchone() is None:
+            await conn.rollback()
+            return None
+        await conn.execute("""
+            INSERT INTO referral_links (telegram_id,token,created_at)
+            VALUES (?, ?, ?) ON CONFLICT(telegram_id) DO NOTHING
+        """, (telegram_id, uuid.uuid4().hex, get_current_time()))
+        cur = await conn.execute("SELECT token FROM referral_links WHERE telegram_id=?", (telegram_id,))
+        token = (await cur.fetchone())[0]
+        cur = await conn.execute("""
+            SELECT COUNT(*),
+                   COALESCE(SUM(CASE WHEN awarded_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(reward_days),0)
+            FROM referral_invites WHERE inviter_id=?
+        """, (telegram_id,))
+        invited, rewarded, days = await cur.fetchone()
+        await conn.commit()
+        return {"token": token, "invited": invited, "rewarded": rewarded, "reward_days": days}

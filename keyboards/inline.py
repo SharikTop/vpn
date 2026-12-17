@@ -31,6 +31,7 @@ def home_keyboard() -> InlineKeyboardMarkup:
 def balance_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Пополнить баланс", callback_data="balance:top_up")],
+        [InlineKeyboardButton(text="🎁 Пригласить друга", callback_data="profile:referral")],
         [
             InlineKeyboardButton(text="История", callback_data="balance:history"),
             InlineKeyboardButton(text="↻ Обновить", callback_data="balance:refresh"),
@@ -60,5 +61,13 @@ def history_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="‹ К профилю", callback_data="balance:back"),
             InlineKeyboardButton(text="↻ Обновить", callback_data="balance:history"),
         ],
+        [menu_button()],
+    ])
+
+
+def referral_keyboard(share_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Поделиться ссылкой", url=share_url)],
+        [InlineKeyboardButton(text="‹ К профилю", callback_data="balance:back")],
         [menu_button()],
     ])

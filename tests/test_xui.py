@@ -411,6 +411,56 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
             await bot.admin_credit_handler(msg)
             self.assertEqual(await db.get_balance(123), before + 30000)
 
+    async def test_referral_stable_token_first_registration_only(self):
+        ref = await db.get_referral_summary(123)
+        self.assertRegex(ref["token"], r"^[a-f0-9]{32}$")
+        self.assertEqual(ref["token"], (await db.get_referral_summary(123))["token"])
+        self.assertTrue(await db.register_user(456, "friend", "Friend", ref["token"]))
+        self.assertEqual((await db.get_referral_summary(123))["invited"], 1)
+        other = await db.get_referral_summary(456)
+        self.assertFalse(await db.register_user(456, "friend", "Friend", ref["token"]))
+        self.assertFalse(await db.register_user(123, "test", "Test", other["token"]))
+        self.assertFalse(await db.register_user(123, "test", "Test", ref["token"]))
+        await db.register_user(789, None, "Existing")
+        await db.register_user(789, None, "Existing", ref["token"])
+        self.assertEqual((await db.get_referral_summary(123))["invited"], 1)
+        self.assertEqual((await db.get_referral_summary(456))["invited"], 0)
+
+    async def test_referral_concurrent_registration_attributed_once(self):
+        await db.register_user(456, None, "Other")
+        a = (await db.get_referral_summary(123))["token"]
+        b = (await db.get_referral_summary(456))["token"]
+        results = await asyncio.gather(
+            db.register_user(999, None, "New", a),
+            db.register_user(999, None, "New", b),
+        )
+        self.assertEqual(sorted(results), [False, True])
+        total = (await db.get_referral_summary(123))["invited"] + (await db.get_referral_summary(456))["invited"]
+        self.assertEqual(total, 1)
+
+    async def test_referral_no_reward_for_free_or_test_payment(self):
+        ref = await db.get_referral_summary(123)
+        await db.register_user(456, "friend", "Friend", ref["token"])
+        await db.purchase_tariff(456, "START")
+        await db.create_promo("TESTREF", "STANDARD", 3, 1)
+        await db.redeem_promo(456, "TESTREF")
+        await db.admin_credit_test_balance(123, 456, 30000, "123:99")
+        await db.purchase_tariff(456, "STANDARD")
+        result = await db.get_referral_summary(123)
+        self.assertEqual(result["invited"], 1)
+        self.assertEqual(result["rewarded"], 0)
+        self.assertEqual(result["reward_days"], 0)
+
+    async def test_referral_screen_shares_opaque_link(self):
+        with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"}):
+            import bot
+        with patch.object(bot.bot, "me", AsyncMock(return_value=SimpleNamespace(username="TestNordKeyBot"))):
+            text, keyboard = await bot.referral_screen(123)
+            token = (await db.get_referral_summary(123))["token"]
+            self.assertIn("https://t.me/TestNordKeyBot?start=ref_" + token, text)
+            self.assertIn("не начисляются", text)
+            self.assertIn("https://t.me/share/url?", keyboard.inline_keyboard[0][0].url)
+
 
 if __name__ == "__main__":
     unittest.main()
