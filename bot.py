@@ -146,7 +146,10 @@ def format_data_size(size_bytes: int) -> str:
             if not english():
                 number = number.replace(".", ",")
             return f"{number} {unit}"
-    return f"{size_bytes}{tr(' Б')}"
+    return (
+        format(size_bytes, '') +
+        format(tr(' Б'), '')
+    )
 
 
 def section_title(section: str) -> str:
@@ -178,10 +181,19 @@ def day_label(days: int | None) -> str:
         return f"{days} {'day' if days == 1 else 'days'}"
     if days % 100 not in (11, 12, 13, 14):
         if days % 10 == 1:
-            return f"{days}{tr(' день')}"
+            return (
+                format(days, '') +
+                format(tr(' день'), '')
+            )
         if days % 10 in (2, 3, 4):
-            return f"{days}{tr(' дня')}"
-    return f"{days}{tr(' дней')}"
+            return (
+                format(days, '') +
+                format(tr(' дня'), '')
+            )
+    return (
+        format(days, '') +
+        format(tr(' дней'), '')
+    )
 
 
 async def edit_screen(callback: CallbackQuery, text: str, reply_markup: InlineKeyboardMarkup) -> None:
@@ -201,12 +213,27 @@ async def get_home_text(telegram_id: int) -> str:
     subscription = await get_active_subscription(telegram_id)
     if subscription:
         status = (
-            f"🟢 <b>{escape(subscription['tariff_name'])}{tr('</b> · Активна\nОсталось: <b>')}{day_label(days_remaining(subscription['expires_at']))}{tr('</b>\nДо ')}{format_subscription_date(subscription['expires_at'])}"
+            (
+                '🟢 <b>' +
+                format(escape(subscription['tariff_name']), '') +
+                format(tr('</b> · Активна\nОсталось: <b>'), '') +
+                format(day_label(days_remaining(subscription['expires_at'])), '') +
+                format(tr('</b>\nДо '), '') +
+                format(format_subscription_date(subscription['expires_at']), '')
+            )
         )
     else:
         status = tr('⚪ <b>Нет активной подписки</b>\nВыбери тариф, чтобы начать.')
     return (
-        f"{tr('<b>NORDKEY</b>\n<i>Приватность без границ</i>\n\nПривет, <b>')}{name}</b>!\n\n<blockquote>{status}{tr('</blockquote>\n\nБаланс  <b>')}{format_money(user['balance'])}</b>"
+        (
+            format(tr('<b>NORDKEY</b>\n<i>Приватность без границ</i>\n\nПривет, <b>'), '') +
+            format(name, '') +
+            '</b>!\n\n<blockquote>' +
+            format(status, '') +
+            format(tr('</blockquote>\n\nБаланс  <b>'), '') +
+            format(format_money(user['balance']), '') +
+            '</b>'
+        )
     )
 
 
@@ -261,16 +288,34 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
     elif vpn_service is None and subscription.get("period_id") is None:
         traffic_text = tr('Данные текущего периода недоступны')
     elif traffic_limit is None:
-        traffic_text = f"{tr('<b>Безлимит</b>\nИспользовано ')}{format_data_size(traffic_used)}"
+        traffic_text = (
+            format(tr('<b>Безлимит</b>\nИспользовано '), '') +
+            format(format_data_size(traffic_used), '')
+        )
     else:
         percent = min(100, max(0, traffic_used / traffic_limit * 100)) if traffic_limit > 0 else 0
         traffic_text = (
-            f"<b>{format_data_size(traffic_used)}</b> / {format_data_size(traffic_limit)}\n<code>{progress_bar(traffic_used, traffic_limit)}</code>  {percent:.0f}{tr('%\nДоступно ')}{format_data_size(max(0, traffic_limit - traffic_used))}"
+            (
+                '<b>' +
+                format(format_data_size(traffic_used), '') +
+                '</b> / ' +
+                format(format_data_size(traffic_limit), '') +
+                '\n<code>' +
+                format(progress_bar(traffic_used, traffic_limit), '') +
+                '</code>  ' +
+                format(percent, ('.0f')) +
+                format(tr('%\nДоступно '), '') +
+                format(format_data_size(max(0, traffic_limit - traffic_used)), '')
+            )
         )
 
     if measured:
         stamp = datetime.fromisoformat(measured["measured_at"])
-        traffic_text += f"{tr('\n<i>Замер: ')}{stamp.strftime('%d.%m %H:%M')} UTC</i>"
+        traffic_text += (
+            format(tr('\n<i>Замер: '), '') +
+            format(stamp.strftime('%d.%m %H:%M'), '') +
+            ' UTC</i>'
+        )
         if (datetime.now(timezone.utc) - stamp).total_seconds() > 600:
             traffic_text += tr('\n<i>Данные могут быть устаревшими.</i>')
         if traffic_limit and traffic_used >= traffic_limit:
@@ -279,13 +324,41 @@ async def get_subscription_text(telegram_id: int, subscription: dict | None = No
     location = ""
     if vpn_service:
         chosen = await vpn_service.desired(telegram_id, subscription["tariff_code"])
-        location = f"{tr('Сервер  <b>')}{escape(tr(chosen.label))}</b>\n\n"
+        location = (
+            format(tr('Сервер  <b>'), '') +
+            format(escape(tr(chosen.label)), '') +
+            '</b>\n\n'
+        )
     return (
-        section_title(tr('Подписка')) + f"\n\n🟢 <b>{tariff_name}{tr('</b>  ·  Активна\n\n<blockquote>Осталось  <b>')}{remaining_text}{tr('</b>\nНачало  ')}{started_at}{tr('\nДо  <b>')}{expires_at}</b></blockquote>\n\n{location}<b>{traffic_title}</b>\n{traffic_text}\n\n"
+        section_title(tr('Подписка')) + (
+            '\n\n🟢 <b>' +
+            format(tariff_name, '') +
+            format(tr('</b>  ·  Активна\n\n<blockquote>Осталось  <b>'), '') +
+            format(remaining_text, '') +
+            format(tr('</b>\nНачало  '), '') +
+            format(started_at, '') +
+            format(tr('\nДо  <b>'), '') +
+            format(expires_at, '') +
+            '</b></blockquote>\n\n' +
+            format(location, '') +
+            '<b>' +
+            format(traffic_title, '') +
+            '</b>\n' +
+            format(traffic_text, '') +
+            '\n\n'
+        )
         + (
-            f"{tr('<b>Одновременные IP</b>\nДо ')}{subscription['device_limit']}"
+            (
+                format(tr('<b>Одновременные IP</b>\nДо '), '') +
+                format(subscription['device_limit'], '')
+            )
             if vpn_service is not None else
-            f"{tr('<b>Устройства</b>\n')}{len(devices)}{tr(' из ')}{subscription['device_limit']}"
+            (
+                format(tr('<b>Устройства</b>\n'), '') +
+                format(len(devices), '') +
+                format(tr(' из '), '') +
+                format(subscription['device_limit'], '')
+            )
         )
     )
 
@@ -339,7 +412,24 @@ def get_tariffs_text(tariffs: list[dict], used_start: bool = False) -> str:
         elif code == "STANDARD":
             suffix = tr('\n<i>Для ежедневного использования</i>')
         cards.append(
-            f"<blockquote>{TARIFF_ICONS.get(code, '◇')} <b>{name}</b>\n<b>{price}</b>  /  {day_label(tariff['duration_days'])}{tr('\nОдновременные IP: ')}{tariff['device_limit']} · {tariff_traffic(tariff)}\n{access}{suffix}</blockquote>"
+            (
+                '<blockquote>' +
+                format(TARIFF_ICONS.get(code, '◇'), '') +
+                ' <b>' +
+                format(name, '') +
+                '</b>\n<b>' +
+                format(price, '') +
+                '</b>  /  ' +
+                format(day_label(tariff['duration_days']), '') +
+                format(tr('\nОдновременные IP: '), '') +
+                format(tariff['device_limit'], '') +
+                ' · ' +
+                format(tariff_traffic(tariff), '') +
+                '\n' +
+                format(access, '') +
+                format(suffix, '') +
+                '</blockquote>'
+            )
         )
     return section_title(tr('Тарифы')) + "\n\n" + "\n\n".join(cards)
 
@@ -357,7 +447,23 @@ def tariff_description(tariff: dict) -> str:
     access = tr(SERVER_ACCESS_LABELS.get(tariff.get("server_access"), "Серверы NordKey"))
     extra = tr('\n\n<i>START доступен только один раз.</i>') if code == "START" else ""
     return (
-        section_title(tr('Тариф')) + f"\n\n{TARIFF_ICONS.get(code, '◇')} <b>{escape(tariff['name'])}</b>\n<b>{format_tariff_price(tariff['price'])}</b>  /  {day_label(tariff['duration_days'])}{tr('\n\n<blockquote>Одновременные IP  ')}{tariff['device_limit']}{tr('\nТрафик  ')}{tariff_traffic(tariff)}{tr('\nДоступ  ')}{access}</blockquote>" + extra
+        section_title(tr('Тариф')) + (
+            '\n\n' +
+            format(TARIFF_ICONS.get(code, '◇'), '') +
+            ' <b>' +
+            format(escape(tariff['name']), '') +
+            '</b>\n<b>' +
+            format(format_tariff_price(tariff['price']), '') +
+            '</b>  /  ' +
+            format(day_label(tariff['duration_days']), '') +
+            format(tr('\n\n<blockquote>Одновременные IP  '), '') +
+            format(tariff['device_limit'], '') +
+            format(tr('\nТрафик  '), '') +
+            format(tariff_traffic(tariff), '') +
+            format(tr('\nДоступ  '), '') +
+            format(access, '') +
+            '</blockquote>'
+        ) + extra
     )
 
 
@@ -370,12 +476,32 @@ async def get_profile_text(telegram_id: int) -> str | None:
     subscription = await get_active_subscription(telegram_id)
     if subscription:
         status = (
-            f"🟢 <b>{escape(subscription['tariff_name'])}{tr('</b> · Активна\nДо <b>')}{format_subscription_date(subscription['expires_at'])}</b> · {day_label(days_remaining(subscription['expires_at']))}"
+            (
+                '🟢 <b>' +
+                format(escape(subscription['tariff_name']), '') +
+                format(tr('</b> · Активна\nДо <b>'), '') +
+                format(format_subscription_date(subscription['expires_at']), '') +
+                '</b> · ' +
+                format(day_label(days_remaining(subscription['expires_at'])), '')
+            )
         )
     else:
         status = tr('⚪ Нет активной подписки')
     return (
-        section_title(tr('Профиль')) + f"\n\n👤 <b>{name}</b>\n{username}{tr('\n\n<blockquote>💳 <b>Баланс</b>\n<b>')}{format_money(user['balance'])}{tr('</b></blockquote>\n\n<b>🛡 Подписка</b>\n')}{status}{tr('\n\n<b>Аккаунт</b>\nTelegram ID: <code>')}{telegram_id}{tr('</code>\nВ NordKey с ')}{format_registration_date(user['created_at'])}"
+        section_title(tr('Профиль')) + (
+            '\n\n👤 <b>' +
+            format(name, '') +
+            '</b>\n' +
+            format(username, '') +
+            format(tr('\n\n<blockquote>💳 <b>Баланс</b>\n<b>'), '') +
+            format(format_money(user['balance']), '') +
+            format(tr('</b></blockquote>\n\n<b>🛡 Подписка</b>\n'), '') +
+            format(status, '') +
+            format(tr('\n\n<b>Аккаунт</b>\nTelegram ID: <code>'), '') +
+            format(telegram_id, '') +
+            format(tr('</code>\nВ NordKey с '), '') +
+            format(format_registration_date(user['created_at']), '')
+        )
     )
 
 # ==========================================
@@ -435,7 +561,19 @@ async def referral_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
     link = f"https://t.me/{me.username}?start=ref_{stats['token']}"
     share = "https://t.me/share/url?" + urlencode({"url": link, "text": tr('Приглашаю в NordKey VPN')})
     text = (
-        section_title(tr('Приглашения')) + f"{tr('\n\nПриглашай друзей по своей персональной ссылке.\n\n<blockquote>Приглашено: <b>')}{stats['invited']}{tr('</b>\nПолучено бонусов: <b>')}{stats['rewarded']}{tr('</b>\nБонусных дней: <b>')}{stats['reward_days']}{tr('</b>\nБез начисленного бонуса: <b>')}{stats['invited'] - stats['rewarded']}{tr('</b></blockquote>\n\n<b>+3 дня</b> после первой реальной покупки каждого нового друга.\nПока система оплаты не подключена, приглашения учитываются, но бонусы ещё не начисляются. START, промокоды и тестовый баланс не дают реферальный бонус.\n\nТвоя ссылка:\n<code>')}{escape(link)}</code>"
+        section_title(tr('Приглашения')) + (
+            format(tr('\n\nПриглашай друзей по своей персональной ссылке.\n\n<blockquote>Приглашено: <b>'), '') +
+            format(stats['invited'], '') +
+            format(tr('</b>\nПолучено бонусов: <b>'), '') +
+            format(stats['rewarded'], '') +
+            format(tr('</b>\nБонусных дней: <b>'), '') +
+            format(stats['reward_days'], '') +
+            format(tr('</b>\nБез начисленного бонуса: <b>'), '') +
+            format(stats['invited'] - stats['rewarded'], '') +
+            format(tr('</b></blockquote>\n\n<b>+3 дня</b> после первой реальной покупки каждого нового друга.\nПока система оплаты не подключена, приглашения учитываются, но бонусы ещё не начисляются. START, промокоды и тестовый баланс не дают реферальный бонус.\n\nТвоя ссылка:\n<code>'), '') +
+            format(escape(link), '') +
+            '</code>'
+        )
     )
     return text, referral_keyboard(share)
 
@@ -532,7 +670,10 @@ async def tariff_purchase_handler(callback: CallbackQuery):
                 tr('❌ <b>Недостаточно средств</b>\n\nПополнить баланс пока нельзя: платёжная система ещё не подключена. Вернись позже или выбери START, если ещё не активировал его.')
             )
         else:
-            message_text = f"{tr('⚠️ <b>Не удалось оформить подписку</b>\n\n')}{escape(safe_error(error, "Check your plan or contact support."))}"
+            message_text = (
+                format(tr('⚠️ <b>Не удалось оформить подписку</b>\n\n'), '') +
+                format(escape(safe_error(error, 'Check your plan or contact support.')), '')
+            )
         await edit_screen(
             callback,
             message_text,
@@ -561,7 +702,13 @@ async def tariff_purchase_handler(callback: CallbackQuery):
     await callback.answer(tr('Подписка оформлена!'))
     await edit_screen(
         callback,
-        section_title(tr('Подписка')) + f"{tr('\n\n✓ <b>Подписка оформлена</b>\n\n<blockquote><b>')}{tariff_name}{tr('</b>\nДействует до  <b>')}{escape(expires_text)}</b></blockquote>\n\n"
+        section_title(tr('Подписка')) + (
+            format(tr('\n\n✓ <b>Подписка оформлена</b>\n\n<blockquote><b>'), '') +
+            format(tariff_name, '') +
+            format(tr('</b>\nДействует до  <b>'), '') +
+            format(escape(expires_text), '') +
+            '</b></blockquote>\n\n'
+        )
         + (tr('Готовим VPN-ключ…') if vpn_service else tr('Выдача ключей пока не настроена.')),
         reply_markup=vpn_key_keyboard()
     )
@@ -600,7 +747,11 @@ async def show_vpn_key(callback: CallbackQuery) -> None:
                 text = section_title(tr('VPN-ключ')) + tr('\n\nАктивной подписки нет.')
             else:
                 text = (
-                    section_title(tr('VPN-ключ')) + f"{tr('\n\n✓ <b>Ключ готов</b>\n\n<code>')}{escape(link)}{tr('</code>\n\nНажми на ключ, чтобы скопировать его, и импортируй в приложение с поддержкой VLESS + REALITY.\n<i>Не передавай ключ другим пользователям.</i>')}"
+                    section_title(tr('VPN-ключ')) + (
+                        format(tr('\n\n✓ <b>Ключ готов</b>\n\n<code>'), '') +
+                        format(escape(link), '') +
+                        format(tr('</code>\n\nНажми на ключ, чтобы скопировать его, и импортируй в приложение с поддержкой VLESS + REALITY.\n<i>Не передавай ключ другим пользователям.</i>'), '')
+                    )
                 )
     await edit_screen(callback, text, vpn_key_keyboard())
 
@@ -651,7 +802,17 @@ async def devices_handler(callback: CallbackQuery):
         identity = await vpn_service.current_identity(uid, subscription)
         state = tr('✅ Настроен') if identity else tr('Ожидает синхронизации')
         text = (
-            section_title(tr('Подключения')) + f"{tr('\n\nТариф: <b>')}{escape(subscription['tariff_code'])}{tr('</b>\nСервер: <b>')}{escape(tr(chosen.label))}{tr('</b>\nVPN-ключ: ')}{state}{tr(' (по данным бота)\nЛимит подключений: <b>')}{subscription['device_limit']}{tr(' IP</b>\n\nОдин ключ можно использовать на своих устройствах. Лимит применяется к IP-адресам, а не физическим устройствам.')}"
+            section_title(tr('Подключения')) + (
+                format(tr('\n\nТариф: <b>'), '') +
+                format(escape(subscription['tariff_code']), '') +
+                format(tr('</b>\nСервер: <b>'), '') +
+                format(escape(tr(chosen.label)), '') +
+                format(tr('</b>\nVPN-ключ: '), '') +
+                format(state, '') +
+                format(tr(' (по данным бота)\nЛимит подключений: <b>'), '') +
+                format(subscription['device_limit'], '') +
+                format(tr(' IP</b>\n\nОдин ключ можно использовать на своих устройствах. Лимит применяется к IP-адресам, а не физическим устройствам.'), '')
+            )
         )
         await edit_screen(callback, text, InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=tr('‹ К подписке'), callback_data="subscription:refresh")],
@@ -662,16 +823,28 @@ async def devices_handler(callback: CallbackQuery):
     devices = await get_subscription_devices(uid)
     lines = [
         section_title(tr('Устройства')), "",
-        f"<b>{len(devices)}{tr(' из ')}{subscription['device_limit']}{tr('</b> подключено')}",
+        (
+            '<b>' +
+            format(len(devices), '') +
+            format(tr(' из '), '') +
+            format(subscription['device_limit'], '') +
+            format(tr('</b> подключено'), '')
+        ),
         f"<code>{progress_bar(len(devices), subscription['device_limit'])}</code>",
         "",
     ]
     if devices:
         for index, device in enumerate(devices[:20], 1):
-            label = escape(str(device.get("label") or f"{tr('Устройство ')}{index}")[:80])
+            label = escape(str(device.get("label") or (
+                format(tr('Устройство '), '') +
+                format(index, '')
+            ))[:80])
             lines.append(f"● {label}")
         if len(devices) > 20:
-            lines.append(f"{tr('… и ещё ')}{len(devices) - 20}")
+            lines.append((
+                format(tr('… и ещё '), '') +
+                format(len(devices) - 20, '')
+            ))
     else:
         lines.append(tr('Пока нет подключённых устройств.'))
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -763,7 +936,11 @@ async def deposit_amount_handler(callback: CallbackQuery):
         return
 
     text = (
-        section_title(tr('Пополнение')) + f"{tr('\n\nСумма пополнения: <b>')}{amount_rubles}{tr(' ₽</b>\n\n⏳ <i>Платёжная система пока подключается.</i>\n\nСейчас оплатить и зачислить средства ещё нельзя. Мы сообщим, когда оплата станет доступна.')}"
+        section_title(tr('Пополнение')) + (
+            format(tr('\n\nСумма пополнения: <b>'), '') +
+            format(amount_rubles, '') +
+            format(tr(' ₽</b>\n\n⏳ <i>Платёжная система пока подключается.</i>\n\nСейчас оплатить и зачислить средства ещё нельзя. Мы сообщим, когда оплата станет доступна.'), '')
+        )
     )
 
     await edit_screen(
@@ -929,7 +1106,11 @@ def is_owner(telegram_id: int) -> bool:
 @dp.message(Command("myid"))
 async def myid_handler(message: Message):
     if message.chat.type == "private" and message.from_user is not None:
-        await message.answer(f"{tr('Твой Telegram ID: <code>')}{message.from_user.id}</code>")
+        await message.answer((
+            format(tr('Твой Telegram ID: <code>'), '') +
+            format(message.from_user.id, '') +
+            '</code>'
+        ))
 
 
 @dp.message(Command("admin"))
@@ -1178,7 +1359,15 @@ async def redeem_promo_handler(message: Message):
         return
     # SQLite уже обновлена; VPN worker или кнопка ключа подхватит изменение.
     await message.answer(
-        section_title(tr('Промокод')) + f"\n\n✓ <b>{result['tariff_code']}</b> · +{day_label(result['days'])}{tr('\nДоступ до ')}{format_subscription_date(result['expires_at'])}{tr('\n\nПолучить обновлённый VPN-ключ можно по кнопке ниже.')}",
+        section_title(tr('Промокод')) + (
+            '\n\n✓ <b>' +
+            format(result['tariff_code'], '') +
+            '</b> · +' +
+            format(day_label(result['days']), '') +
+            format(tr('\nДоступ до '), '') +
+            format(format_subscription_date(result['expires_at']), '') +
+            format(tr('\n\nПолучить обновлённый VPN-ключ можно по кнопке ниже.'), '')
+        ),
         reply_markup=vpn_key_keyboard()
     )
 
@@ -1386,16 +1575,35 @@ async def server_list_handler(callback: CallbackQuery):
     chosen = await vpn_service.desired(uid, sub["tariff_code"])
     enabled = await registry.enabled_servers()
     lines = [section_title(tr('Серверы')), "",
-             f"{tr('Тариф: <b>')}{escape(sub['tariff_code'])}</b>",
-             f"{tr('Выбран: <b>')}{escape(tr(chosen.label))}</b>", ""]
+             (
+                 format(tr('Тариф: <b>'), '') +
+                 format(escape(sub['tariff_code']), '') +
+                 '</b>'
+             ),
+             (
+                 format(tr('Выбран: <b>'), '') +
+                 format(escape(tr(chosen.label)), '') +
+                 '</b>'
+             ), ""]
     buttons = []
     for id_, server in vpn_service.servers.items():
         if id_ not in enabled:
             continue
         if not server.permits(sub["tariff_code"]):
-            lines.append(f"🔒 {escape(tr(server.label))} — {server.tier.upper()}")
+            lines.append((
+                '🔒 ' +
+                format(escape(tr(server.label)), '') +
+                ' — ' +
+                format(server.tier.upper(), '')
+            ))
             continue
-        lines.append(f"{'✓' if chosen.id == id_ else '•'} {escape(tr(server.label))} — {health_label(id_)}")
+        lines.append((
+            format('✓' if chosen.id == id_ else '•', '') +
+            ' ' +
+            format(escape(tr(server.label)), '') +
+            ' — ' +
+            format(health_label(id_), '')
+        ))
         if chosen.id != id_:
             buttons.append([InlineKeyboardButton(text=tr(server.label), callback_data=f"server:select:{id_}")])
     if sub["tariff_code"] == "START":
@@ -1416,7 +1624,11 @@ async def server_select_handler(callback: CallbackQuery):
     if not sub or not server or not server.permits(sub["tariff_code"]) or id_ not in await registry.enabled_servers():
         await callback.answer(tr('Сервер недоступен для твоего тарифа.'), show_alert=True)
         return
-    text = (section_title(tr('Смена сервера')) + f"{tr('\n\nПереключиться на <b>')}{escape(tr(server.label))}{tr('</b>?\n\nСтарый ключ будет отключён до активации нового. Срок и баланс не изменятся.')}")
+    text = (section_title(tr('Смена сервера')) + (
+        format(tr('\n\nПереключиться на <b>'), '') +
+        format(escape(tr(server.label)), '') +
+        format(tr('</b>?\n\nСтарый ключ будет отключён до активации нового. Срок и баланс не изменятся.'), '')
+    ))
     await edit_screen(callback, text, InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=tr('Подтвердить'), callback_data=f"server:confirm:{id_}")],
         [InlineKeyboardButton(text=tr('‹ Серверы'), callback_data="server:list")],
@@ -1435,10 +1647,18 @@ async def server_confirm_handler(callback: CallbackQuery):
         link = await vpn_service.select_server(callback.from_user.id, id_)
         if not link:
             raise XUIError("Нет активной подписки.")
-        text = (section_title(tr('VPN-ключ')) + f"{tr('\n\n✓ <b>Ключ готов</b>\n\n<code>')}{escape(link)}{tr('</code>\n\nИмпортируй его в VPN-приложение. Не передавай ключ другим.')}")
+        text = (section_title(tr('VPN-ключ')) + (
+            format(tr('\n\n✓ <b>Ключ готов</b>\n\n<code>'), '') +
+            format(escape(link), '') +
+            format(tr('</code>\n\nИмпортируй его в VPN-приложение. Не передавай ключ другим.'), '')
+        ))
     except XUIError as exc:
         # Only adapter/service-generated safe errors, no raw panel payload.
-        text = section_title(tr('Серверы')) + f"\n\n{escape(safe_error(exc, "Could not switch servers."))}{tr('\n\nПроверь выбранный сервер и повтори без оплаты.')}"
+        text = section_title(tr('Серверы')) + (
+            '\n\n' +
+            format(escape(safe_error(exc, 'Could not switch servers.')), '') +
+            format(tr('\n\nПроверь выбранный сервер и повтори без оплаты.'), '')
+        )
     except Exception:
         logger.error("Ошибка переключения сервера.")
         text = section_title(tr('Серверы')) + tr('\n\nНе удалось завершить переключение. Попробуй позже.')
@@ -1453,7 +1673,13 @@ async def admin_servers_text() -> str:
     lines = [section_title("Серверы"), ""]
     for id_, server in vpn_service.servers.items():
         health = vpn_service.health.get(id_)
-        lines += [f"<b>{escape(tr(server.label))}</b> · <code>{escape(id_)}</code>",
+        lines += [(
+            '<b>' +
+            format(escape(tr(server.label)), '') +
+            '</b> · <code>' +
+            format(escape(id_), '') +
+            '</code>'
+        ),
                   f"Доступ: {server.tier} · {'Включён' if id_ in enabled else 'Отключён'}",
                   f"{health_label(id_)}" + (f" · проверка {health.elapsed_ms} мс" if health else ""),
                   f"Потенциально активных ключей в БД: {counts.get(id_,0)}"]
