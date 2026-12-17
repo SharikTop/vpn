@@ -2176,16 +2176,19 @@ async def get_due_subscription_notices(limit: int = 50) -> list[dict]:
                     CASE WHEN expires_at <= ? THEN 'expired'
                          WHEN expires_at <= ? THEN '1d' ELSE '3d' END AS stage
                 FROM subscriptions
-                WHERE status = 'active' AND expires_at > ? AND expires_at <= ?
+                WHERE status IN ('active','expired') AND expires_at > ? AND expires_at <= ?
+                  AND (status='active' OR expires_at<=?)
             )
             SELECT d.*, u.first_name FROM due d JOIN users u ON u.telegram_id=d.telegram_id
-            WHERE NOT EXISTS (
+            WHERE NOT EXISTS (SELECT 1 FROM subscriptions newer WHERE newer.telegram_id=d.telegram_id
+                  AND newer.id<>d.subscription_id AND newer.status='active' AND newer.expires_at>?)
+              AND NOT EXISTS (
                 SELECT 1 FROM subscription_notices n
                 WHERE n.subscription_id=d.subscription_id AND n.expires_at=d.expires_at
                   AND n.stage=d.stage
             )
             ORDER BY expires_at, subscription_id LIMIT ?
-        """, (now, tomorrow, yesterday, in_three_days, limit))
+        """, (now, tomorrow, yesterday, in_three_days, now, now, limit))
         return [dict(row) for row in await cursor.fetchall()]
 
 
@@ -2193,8 +2196,12 @@ async def notice_is_current(notice: dict) -> bool:
     async with db_connection() as conn:
         cursor = await conn.execute("""
             SELECT 1 FROM subscriptions
-            WHERE id=? AND telegram_id=? AND status='active' AND expires_at=?
-        """, (notice["subscription_id"], notice["telegram_id"], notice["expires_at"]))
+            WHERE id=? AND telegram_id=? AND expires_at=?
+              AND (status='active' OR (status='expired' AND ?='expired'))
+              AND NOT EXISTS (SELECT 1 FROM subscriptions newer WHERE newer.telegram_id=? AND newer.id<>?
+                  AND newer.status='active' AND newer.expires_at>?)
+        """, (notice["subscription_id"],notice["telegram_id"],notice["expires_at"],notice["stage"],
+                   notice["telegram_id"],notice["subscription_id"],get_current_time()))
         return await cursor.fetchone() is not None
 
 

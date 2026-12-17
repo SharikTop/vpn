@@ -84,8 +84,10 @@ async def traffic_alert(bot, row, used):
     stage = 100 if used >= limit else 80
     async with db.db_connection() as conn:
         cur = await conn.execute("""
-            SELECT 1 FROM subscriptions WHERE id=? AND status='active' AND expires_at>?
-        """, (row["subscription_id"], db.get_current_time()))
+            SELECT 1 FROM subscriptions s JOIN tariffs t ON t.code=s.tariff_code
+            WHERE s.id=? AND s.status='active' AND s.expires_at>? AND t.traffic_limit_bytes=?
+              AND (? IS NULL OR s.expires_at=?)
+        """, (row["subscription_id"], db.get_current_time(),limit,row.get("synced_expires_at"),row.get("synced_expires_at")))
         if not await cur.fetchone():
             return
         cur = await conn.execute("SELECT 1 FROM traffic_notices WHERE subscription_id=? AND stage>=?",

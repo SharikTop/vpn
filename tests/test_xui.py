@@ -465,7 +465,7 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
             text, keyboard = await bot.referral_screen(123)
             token = (await db.get_referral_summary(123))["token"]
             self.assertIn("https://t.me/TestNordKeyBot?start=ref_" + token, text)
-            self.assertIn("не начисляются", text)
+            self.assertIn("Новые бонусы пока отключены", text)
             self.assertIn("https://t.me/share/url?", keyboard.inline_keyboard[0][0].url)
 
     async def test_profile_layout_escapes_name_and_shows_expiry(self):
@@ -476,7 +476,7 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
         text = await bot.get_profile_text(123)
         self.assertIn("&lt;Nord&gt;", text)
         self.assertIn("@testname", text)
-        self.assertIn("💳 <b>Баланс</b>", text)
+        self.assertIn("💳 <b>Внутренний баланс</b>", text)
         self.assertIn("STANDARD", text)
         self.assertIn("16.01.2027", text)
         self.assertIn("<code>123</code>", text)

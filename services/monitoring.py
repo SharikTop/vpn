@@ -69,7 +69,10 @@ async def deliver_once(bot, owner_id, server_ids):
             active = bool((await cur.fetchone())[0])
             await cur.close()
             relevant = sid in server_ids and (sid == "primary" or active)
-        if relevant:
+        if sid=="@stars":
+            title="🔴 Сверка Stars требует внимания" if state=="down" else "🟢 Сверка Stars восстановилась"
+            await bot.send_message(owner_id,f"{title}\nСобытие: {created}\nПроверь /admin_stars_reconcile и /admin_stars_orders.",parse_mode=None)
+        elif relevant:
             title = "🔴 Сбой проверки 3X-UI" if state == "down" else "🟢 Проверка 3X-UI восстановилась"
             await bot.send_message(owner_id, f"{title}\nСервер: {sid}\nСобытие: {created}\n"
                                    "Два последовательных замера. Это проверка панели/Xray, не тест VPN-туннеля.",
@@ -92,3 +95,22 @@ async def notification_worker(bot, owner_id, server_ids):
         except Exception:
             logger.warning("Не удалось отправить уведомление мониторинга; повторим.")
         await asyncio.sleep(delay)
+
+
+async def record_payment_check(complete, issues):
+    """Reuse durable monitor outbox, but keep payment events distinct."""
+    checked=db.get_current_time()
+    healthy=bool(complete and not issues)
+    async with db.db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        row=await (await conn.execute("SELECT status,good,bad FROM monitor_state WHERE server_id='@stars'")).fetchone()
+        old,good,bad=row or ("unknown",0,0)
+        good=min(good+1,2) if healthy else 0
+        bad=min(bad+1,2) if not healthy else 0
+        state="up" if good==2 else "down" if bad==2 else old
+        await conn.execute("""INSERT INTO monitor_state VALUES('@stars',?,?,?,?)
+            ON CONFLICT(server_id) DO UPDATE SET status=excluded.status,good=excluded.good,
+            bad=excluded.bad,checked_at=excluded.checked_at""",(state,good,bad,checked))
+        if state!=old and (state=="down" or old=="down"):
+            await conn.execute("INSERT INTO monitor_events(server_id,status,created_at) VALUES('@stars',?,?)",(state,checked))
+        await conn.commit()

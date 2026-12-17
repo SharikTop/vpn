@@ -20,13 +20,13 @@ def notice_text(notice: dict, lang: str = "ru") -> str:
     greeting = (first + ", " if first else "")
     icon = visual.icon("bell")
     if lang == "en":
-        title = "Your subscription has expired" if notice["stage"]=="expired" else "Your subscription expires soon"
+        title = {"expired":"Your subscription has expired","1d":"Your subscription expires within 24 hours","3d":"Your subscription expires within 3 days"}[notice["stage"]]
         detail = "Expired" if notice["stage"]=="expired" else "Valid until"
         prompt = "Choose a plan to restore access." if notice["stage"]=="expired" else "Check your plan to keep connected."
         if first:
             prompt=prompt[0].lower()+prompt[1:]
         return f"<b>NORDKEY / Subscription</b>\n\n{icon} <b>{title}</b>\n\n{greeting}{prompt}\n\n<blockquote><b>{name}</b>\n{detail}: {date}</blockquote>"
-    title = "Подписка закончилась" if notice["stage"]=="expired" else "Подписка скоро закончится"
+    title = {"expired":"Подписка закончилась","1d":"До окончания подписки меньше суток","3d":"До окончания подписки не больше 3 дней"}[notice["stage"]]
     detail = "Закончилась" if notice["stage"]=="expired" else "Действует до"
     prompt = "выбери тариф, чтобы восстановить доступ." if notice["stage"]=="expired" else "проверь тариф, чтобы сохранить доступ."
     if not first:
@@ -43,6 +43,7 @@ async def send_due_notices(bot, *, pause: float = 0.1) -> int:
             lang = await db.get_user_language(notice["telegram_id"])
             await visual.send_text(bot.send_message,notice_text(notice,lang),notice["telegram_id"],
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="Renew subscription" if lang == "en" else "Продлить подписку", callback_data="tariff:list")],
                     [InlineKeyboardButton(text="My subscription" if lang == "en" else "Моя подписка", callback_data="subscription:refresh")]
                 ]),
             )
@@ -73,20 +74,20 @@ def referral_notice_text(notice: dict, lang: str = "ru") -> str:
     if lang == "en":
         if notice["kind"] == "rewarded":
             return ("<b>NORDKEY / Referrals</b>\n\n"+visual.icon("success")+" <b>Bonus awarded!</b>\n\n"
-                    f"Your friend made their first confirmed purchase. Your bonus: <b>+{notice['days']} days.</b>")
+                    f"Your bonus: <b>+{notice['days']} days</b> for your next eligible Stars purchase.")
         return ("<b>NORDKEY / Referrals</b>\n\n"+visual.icon("welcome")+" <b>You have a new referral!</b>\n\n"
-                "A new user registered through your link.\n\nBonus days are awarded after their first real purchase.")
+                "A new user registered through your link.\n\nCheck My referrals for current bonus rules.")
     if notice["kind"] == "rewarded":
         return (
             "<b>NORDKEY / Приглашения</b>\n\n"
             +visual.icon("success")+" <b>Бонус начислен!</b>\n\n"
-            f"Друг совершил первую подтверждённую покупку. Твой бонус: <b>+{notice['days']} дн.</b>"
+            f"Твой бонус: <b>+{notice['days']} дн.</b> к следующей подходящей покупке Stars."
         )
     return (
         "<b>NORDKEY / Приглашения</b>\n\n"
         +visual.icon("welcome")+" <b>У тебя новое приглашение!</b>\n\n"
         "Новый пользователь зарегистрировался в NordKey по твоей ссылке.\n\n"
-        "Бонусные дни полагаются после первой реальной покупки."
+        "Актуальные условия бонусов — в разделе приглашений."
     )
 
 

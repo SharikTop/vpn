@@ -1,4 +1,5 @@
 from services.i18n import tr
+from services import stars_live
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 
@@ -30,6 +31,13 @@ def home_keyboard() -> InlineKeyboardMarkup:
 
 
 def balance_keyboard() -> InlineKeyboardMarkup:
+    if stars_live.public_configured():
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=tr("Тарифы и оплата","Plans and payment"),callback_data="tariff:list")],
+            [InlineKeyboardButton(text=tr("История Stars","Stars history"),callback_data="stars:history")],
+            [InlineKeyboardButton(text=tr("🎁 Пригласить друга"),callback_data="profile:referral")],
+            [InlineKeyboardButton(text=tr("Внутренние операции","Internal transactions"),callback_data="balance:history")],
+            [menu_button()]])
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=tr('Пополнить баланс'), callback_data="balance:top_up")],
         [InlineKeyboardButton(text=tr('🎁 Пригласить друга'), callback_data="profile:referral")],
@@ -37,21 +45,6 @@ def balance_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=tr('История'), callback_data="balance:history"),
             InlineKeyboardButton(text=tr('↻ Обновить'), callback_data="balance:refresh"),
         ],
-        [menu_button()],
-    ])
-
-
-def deposit_amount_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="100 ₽", callback_data="deposit:100"),
-            InlineKeyboardButton(text="300 ₽", callback_data="deposit:300"),
-        ],
-        [
-            InlineKeyboardButton(text="500 ₽", callback_data="deposit:500"),
-            InlineKeyboardButton(text="1000 ₽", callback_data="deposit:1000"),
-        ],
-        [InlineKeyboardButton(text=tr('‹ К профилю'), callback_data="balance:back")],
         [menu_button()],
     ])
 

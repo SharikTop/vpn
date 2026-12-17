@@ -161,7 +161,7 @@ async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect
             if tuple(prior[1:5])!=(uid,payload,amount,currency):
                 raise ValueError("Charge identity mismatch")
             return {"id":prior[0],"state":prior[5],"end":prior[6],"duplicate":True}
-        row=await _one(c,"SELECT telegram_id,tariff_code,amount,quote,state,expires_at FROM stars_orders WHERE token=?",(token,))
+        row=await _one(c,"SELECT telegram_id,tariff_code,amount,quote,state,expires_at,terms_digest FROM stars_orders WHERE token=?",(token,))
         quote=None
         blocked=await _one(c,"SELECT 1 FROM stars_payments WHERE telegram_id=? AND state IN ('needs_refund','refund_pending','refunded_review')",(uid,))
         if allow_grant and not blocked and row and row[0]==uid and row[2]==amount and row[4]=="approved" and row[5]>now and not recurring and not await db.maintenance_enabled(c):
@@ -175,6 +175,7 @@ async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect
         sub=period=start=end=None
         extension=False
         state="needs_refund"
+        credits=[]
         if quote is not None:
             plan=row[1]; tariff=quote["tariff"]; active=quote["active"]
             # Clear stale active row to respect the core unique index.
@@ -184,7 +185,10 @@ async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect
                 active=None
             extension=bool(active)
             start=active[2] if active else now
-            end=db.get_datetime_after_days(30,start)
+            if prefix==LIVE_PREFIX and row[6]:
+                from services import growth
+                credits=await growth.select_credit(c,uid)
+            end=db.get_datetime_after_days(30+sum(days for _,days in credits),start)
             if active:
                 sub=active[0]
                 await c.execute("UPDATE subscriptions SET expires_at=?,updated_at=? WHERE id=?",(end,now,sub))
@@ -201,8 +205,10 @@ async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect
             await c.execute("UPDATE stars_orders SET state='cancelled' WHERE token=?",(token,))
         await c.execute("""INSERT INTO stars_payments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (receipt,charge,payload,uid,amount,currency,state,token if row else None,sub,period,start,end,int(extension),now))
+        if credits:
+            await growth.apply_credit(c,credits,receipt)
         await c.commit()
-        return {"id":receipt,"state":state,"end":end,"duplicate":False}
+        return {"id":receipt,"state":state,"end":end,"duplicate":False,"bonus_days":sum(days for _,days in credits)}
 
 
 async def history(uid, *, connect=None):
@@ -263,5 +269,8 @@ async def finish_refund(uid,charge,amount=None,payload=None, *, connect=None):
             else:
                 outcome="refunded_review"
         await c.execute("UPDATE stars_payments SET state=? WHERE id=?",(outcome,receipt))
+        if connect is None:
+            from services import growth
+            await growth.on_refund(c,receipt,outcome)
         await c.commit()
         return outcome

@@ -120,7 +120,7 @@ class VisualTest(unittest.IsolatedAsyncioTestCase):
                 welcome,_=await self.bot.welcome_screen(123)
                 about,_=info.screen("about")
                 self.assertIn("&lt;Tester&gt;",welcome)
-                self.assertIn("3.2",about)
+                self.assertIn("3.6",about)
                 self.assertIn("@NordKeySupport",about)
                 if code=="en":
                     self.assertNotRegex(welcome+about,"[А-Яа-яЁё]")

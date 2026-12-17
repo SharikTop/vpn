@@ -109,7 +109,7 @@ class InfoTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual({b.callback_data for b in buttons(kb) if b.callback_data and b.callback_data.startswith("help:")},
                                          {"help:android","help:ios","help:windows","help:macos","help:faq"})
                     if section=="about":
-                        self.assertIn("3.2",text)
+                        self.assertIn("3.6",text)
                     if section=="language":
                         self.assertEqual({b.callback_data for b in buttons(kb) if b.text.startswith("✓")},{"lang:set:"+lang})
             finally:language.reset(token)
@@ -174,7 +174,7 @@ class InfoTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await notices.send_due_notices(telegram,pause=0),1)
         self.assertIn("expired",telegram.send_message.await_args.args[1])
         self.assertNotRegex(telegram.send_message.await_args.args[1],"[А-Яа-яЁё]")
-        self.assertEqual(buttons(telegram.send_message.await_args.kwargs["reply_markup"])[0].text,"My subscription")
+        self.assertEqual([b.text for b in buttons(telegram.send_message.await_args.kwargs["reply_markup"])],["Renew subscription","My subscription"])
         invite={"inviter_id":123,"kind":"registered"}
         with patch.object(db,"get_pending_referral_notices",AsyncMock(return_value=[invite])),patch.object(db,"finish_referral_notice",AsyncMock()):
             self.assertEqual(await notices.send_referral_notices(telegram,pause=0),1)

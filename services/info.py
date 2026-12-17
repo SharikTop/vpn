@@ -79,10 +79,10 @@ def screen(section):
               visual.icon("support")+" "+tr("Поддержка @NordKeySupport","Support @NordKeySupport")+"\n\n"+
               "<blockquote>"+visual.icon("start")+" "+tr("<b>START — пробный доступ</b>","<b>START — trial access</b>")+
               "\n"+tr("30 дней · 10 ГБ · 1 IP","30 days · 10 GB · 1 IP")+"</blockquote>\n\n"+
-              (tr("<i>NordKey · 3.2\nОплата подписок через Telegram Stars.</i>",
-                  "<i>NordKey · 3.2\nSubscription payments via Telegram Stars.</i>") if stars_live.public_configured() else
-               tr("<i>NordKey · 3.2\nПредрелиз. Онлайн-оплата недоступна.</i>",
-                  "<i>NordKey · 3.2\nPre-release. Online payments unavailable.</i>")))
+              (tr("<i>NordKey · 3.6\nОплата подписок через Telegram Stars.</i>",
+                  "<i>NordKey · 3.6\nSubscription payments via Telegram Stars.</i>") if stars_live.public_configured() else
+               tr("<i>NordKey · 3.6\nПредрелиз. Онлайн-оплата недоступна.</i>",
+                  "<i>NordKey · 3.6\nPre-release. Online payments unavailable.</i>")))
         kb=markup([button("Тарифы","Plans","tariff:list"),button("Помощь","Help","menu:help")],
                   [button("Документы сервиса","Service documents","menu:documents")],[support_button()])
     elif section=="documents":

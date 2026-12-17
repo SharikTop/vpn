@@ -236,6 +236,11 @@ async def reconcile(bot):
             issues+=1
             complete=False
         await _save_scan(complete,issues)
+        from services import monitoring
+        try:
+            await monitoring.record_payment_check(complete,issues)
+        except Exception:
+            log.warning("Не удалось записать состояние мониторинга Stars.")
         return complete,issues
 
 

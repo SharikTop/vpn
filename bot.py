@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui, stars, stars_live, commerce_docs
+from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui, stars, stars_live, commerce_docs, growth
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -555,9 +555,9 @@ async def get_profile_text(telegram_id: int) -> str | None:
             format(name, '') +
             '</b>\n' +
             format(username, '') +
-            format(tr('\n\n<blockquote>💳 <b>Баланс</b>\n<b>'), '') +
-            format(format_money(user['balance']), '') +
-            format(tr('</b></blockquote>\n\n<b>🛡 Подписка</b>\n'), '') +
+            (tr('\n\n<blockquote>💳 Оплата через Telegram Stars</blockquote>','\n\n<blockquote>💳 Payments via Telegram Stars</blockquote>') if stars_live.public_configured() and not user['balance'] else
+             tr('\n\n<blockquote>💳 <b>Внутренний баланс</b>\n<b>','\n\n<blockquote>💳 <b>Internal balance</b>\n<b>')+format_money(user['balance'])+'</b></blockquote>') +
+            tr('\n\n<b>🛡 Подписка</b>\n','\n\n<b>🛡 Subscription</b>\n') +
             format(status, '') +
             format(tr('\n\n<b>Аккаунт</b>\nTelegram ID: <code>'), '') +
             format(telegram_id, '') +
@@ -630,6 +630,7 @@ async def referral_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
     stats = await get_referral_summary(telegram_id)
     if stats is None:
         return section_title(tr('Приглашения')) + tr('\n\nСначала отправь /start.'), home_keyboard()
+    available,used,revoked=await growth.balance(telegram_id)
     me = await bot.me()
     link = f"https://t.me/{me.username}?start=ref_{stats['token']}"
     share = "https://t.me/share/url?" + urlencode({"url": link, "text": tr('Приглашаю в NordKey VPN')})
@@ -643,7 +644,14 @@ async def referral_screen(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
             format(stats['reward_days'], '') +
             format(tr('</b>\nБез начисленного бонуса: <b>'), '') +
             format(stats['invited'] - stats['rewarded'], '') +
-            format(tr('</b></blockquote>\n\n<b>+3 дня</b> после первой реальной покупки каждого нового друга.\nПока система оплаты не подключена, приглашения учитываются, но бонусы ещё не начисляются. START, промокоды и тестовый баланс не дают реферальный бонус.\n\nТвоя ссылка:\n<code>'), '') +
+            '</b></blockquote>' +
+            tr(f'\nДоступно для следующей покупки: <b>{available} дн.</b>\nИспользовано: {used}\nОтозвано / на проверке: {revoked}',
+               f'\nAvailable for next purchase: <b>{available} days</b>\nUsed: {used}\nRevoked / under review: {revoked}') +
+            (tr('\n\n+3 дня за первую подтверждённую покупку друга после 21 дня без возврата. Бонус добавляется к следующей покупке Stars (до 30 дней за раз). START, промокоды и тесты не учитываются.',
+                '\n\n+3 days for a friend’s first confirmed purchase after 21 days without refund. Credit applies to your next Stars purchase (up to 30 days at a time). Trials, promo codes and tests do not count.')
+             if growth.enabled() else tr('\n\nНовые бонусы пока отключены. Уже доступные бонусы сохраняются.',
+                                         '\n\nNew bonuses are paused. Available credits are preserved.')) +
+            tr('\n\nТвоя ссылка:\n<code>','\n\nYour link:\n<code>') +
             format(escape(link), '') +
             '</code>'
         )
@@ -736,6 +744,10 @@ async def public_stars_offer(callback,code):
                 raise MaintenanceError()
             quote=await ops.db._purchase_quote(conn,uid,code,ops.db.get_current_time())
         description=tariff_description(quote["tariff"])
+        available,_,_=await growth.balance(uid)
+        if available:
+            description+=tr(f"\n\nДоступный бонус: до {min(available,growth.MAX_REDEEM)} дн. при успешной оплате (при наличии на момент оплаты).",
+                            f"\n\nAvailable bonus: up to {min(available,growth.MAX_REDEEM)} days on successful payment (subject to availability at settlement).")
         if quote["active"] and quote["active"][1]=="START":
             description+=tr("\n\n⚠️ Оставшиеся дни START не переносятся.",
                             "\n\n⚠️ Remaining START days will not carry over.")
@@ -1259,7 +1271,7 @@ async def admin_handler(message: Message):
     pending = (len(await vpn_service.pending_users())
                if vpn_service is not None else None)
     backend = "Включена" if vpn_service is not None else "Отключена"
-    notifications = "Включены" if os.getenv("NOTIFICATIONS_ENABLED", "false").strip().lower() in {"1", "true", "yes"} else "Отключены"
+    notifications = "Включены" if os.getenv("NOTIFICATIONS_ENABLED", "true").strip().lower() in {"1", "true", "yes"} else "Отключены"
     lines = [
         section_title("Администрирование"),
         "",
@@ -1300,7 +1312,7 @@ async def admin_handler(message: Message):
         "/admin_stars_live — реальный пилот Stars (только владелец)",
         "/admin_stars_reconcile — сверка операций Telegram",
         "/admin_stars_orders — реальные платежи",
-        "/admin_stars_demo — закрытое демо Stars",
+        "/admin_sales — аналитика продаж Stars",
         "/admin_security — безопасность",
         "/admin_audit — журнал действий",
         "/admin_preflight — готовность к запуску",
@@ -1309,6 +1321,8 @@ async def admin_handler(message: Message):
         "/admin_servers — серверы и состояние",
         "/admin_server ID ON/OFF CONFIRM — включить/отключить дополнительный сервер",
     ]
+    if not stars_live.flag("ADMIN_TEST_CREDIT_ENABLED"):
+        lines=[line for line in lines if not line.startswith(("/admin_credit ","/admin_debit "))]
     await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Пользователи", callback_data="owner:users"),
          InlineKeyboardButton(text="Промокоды", callback_data="owner:promos")],
@@ -1322,7 +1336,7 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="Безопасность", callback_data="owner:security")],
         [InlineKeyboardButton(text="Готовность к запуску", callback_data="owner:preflight"),
          InlineKeyboardButton(text="Оформление", callback_data="owner:visual")],
-        [stars_demo_ui.btn("⭐ Stars · демо","home")],
+        [InlineKeyboardButton(text="⭐ Продажи Stars",callback_data="owner:sales:30")],
     ]))
 
 
@@ -1388,6 +1402,10 @@ async def admin_status_text():
             elif good == 1 or bad == 1:
                 label += " (повторная проверка)"
             lines.append(f"{sid} — {label} · {escape(checked)}")
+    payment=states.get("@stars")
+    if payment:
+        fresh=0 <= (datetime.now(timezone.utc)-datetime.fromisoformat(payment[3])).total_seconds() <= 600
+        lines.append("Сверка Stars: "+({"up":"🟢 успешна","down":"🔴 ошибка","unknown":"⚪ уточняется"}[payment[0]] if fresh else "⚪ замер устарел"))
     lines += ["", "Мониторинг проверяет API панели и доступный статус Xray, не сам VPN-туннель."]
     return "\n".join(lines)
 
@@ -1534,18 +1552,8 @@ async def pay_support_handler(message: Message):
 @dp.message(Command("admin_stars"))
 async def admin_stars_status(message: Message):
     if await require_owner(message):
-        await message.answer(section_title("Оплата Stars")+"\n\n"
-                             "Режим: закрытая демонстрация и реальный пилот для владельца.\n"
-                             +("Публичные онлайн-платежи: настроены.\n" if stars_live.public_configured() else "Публичные онлайн-платежи: отключены.\n")+""
-                             +("Пилот: включён в конфигурации.\n" if stars_live.configured() else "Рабочие онлайн-платежи: отключены.\n")+
-                             "Демо-XTR не связаны с балансами ₽ и текущими VPN-ключами.\n"
-                             "Согласованный прайс (30 дней):\n"
-                             f"STANDARD — <b>{stars.STARS_PRICES['STANDARD']} ⭐</b>\n"
-                             f"PREMIUM — <b>{stars.STARS_PRICES['PREMIUM']} ⭐</b>\n\n"
-                             "Отдельный тестовый бот сохранён. Реальные продажи — после проверки условий и платёжного протокола.",
-                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                                 [stars_demo_ui.btn("Открыть демо ⭐","home")],
-                                 [InlineKeyboardButton(text="Реальный пилот Stars",callback_data="owner:sl:home")]]))
+        text,kb=await stars_pilot_screen(message.from_user.id)
+        await message.answer(text,reply_markup=kb)
 
 
 LIVE_STATES={"granted":"Подписка оплачена","needs_refund":"Нужен возврат",
@@ -1555,7 +1563,7 @@ LIVE_STATES={"granted":"Подписка оплачена","needs_refund":"Ну�
 
 async def stars_pilot_screen(uid):
     reason=await stars_live.pilot_reason(uid,vpn_service)
-    lines=[section_title("Stars · Реальный пилот"),"",
+    lines=[section_title("Stars · Управление оплатой"),"",
            "<b>Внимание: настоящие Stars.</b> Не демонстрация.",
            ("Публичные покупки настроены." if stars_live.public_configured() else "Публичные покупки закрыты.")+" Один платёж — 30 дней, без автопродления.",
            f"STANDARD — <b>{stars.STARS_PRICES['STANDARD']} ⭐</b>",
@@ -1669,6 +1677,7 @@ async def stars_successful_payment(message: Message):
     if result["state"]=="granted":
         await message.answer(section_title("Оплата Stars")+"\n\n"
             +("✓ Платёж уже учтён." if result["duplicate"] else "✓ Платёж получен, подписка оформлена.")
+            +(f"\nРеферальный бонус: +{result['bonus_days']} дн." if result.get("bonus_days") else "")
             +f"\nСумма: {p.total_amount} XTR\nДо: {format_subscription_date(result['end'])}\nID: <code>{result['id']}</code>"
             +"\n\nПолучить или обновить VPN-ключ можно по кнопке. /paysupport",
             reply_markup=vpn_key_keyboard())
@@ -1767,6 +1776,9 @@ _stars_demo_lock=asyncio.Lock()
 async def admin_stars_demo_handler(message: Message):
     if not await require_owner(message):
         return
+    if not stars_live.flag("NORDKEY_STARS_DEMO_ENABLED"):
+        await message.answer("Демо Stars отключено. Рабочие данные сохранены.")
+        return
     try:
         async with _stars_demo_lock:
             text,kb=await stars_demo_ui.dashboard(message.from_user.id)
@@ -1780,6 +1792,9 @@ async def admin_stars_demo_handler(message: Message):
 async def admin_stars_demo_callback(callback: CallbackQuery):
     if not security.private_actor(callback) or not is_owner(callback.from_user.id):
         await callback.answer("Недоступно.",show_alert=True)
+        return
+    if not stars_live.flag("NORDKEY_STARS_DEMO_ENABLED"):
+        await callback.answer("Демо отключено.",show_alert=True)
         return
     try:
         async with _stars_demo_lock:
@@ -2011,7 +2026,7 @@ async def finance_screen(period="30"):
              f"Поступления: {format_money(income)} · {income_count} записей",
              f"Расходы: {format_money(expense)} · {expense_count} записей",
              f"Денежный результат: <b>{signed_money(income-expense)}</b>",
-             "<i>Только внесённые владельцем записи, не бухгалтерская прибыль. Платёжная система не подключена.</i>",
+             "<i>Только внесённые владельцем записи, не бухгалтерская прибыль. Stars учитываются отдельно.</i>",
              "", "<b>Внутренний баланс — не выручка</b>",
              f"Покупки и продления: {purchases} · {format_money(spent)}",
              f"Уникальных покупателей: {stats['buyers']}",
@@ -2029,6 +2044,37 @@ async def finance_screen(period="30"):
         [InlineKeyboardButton(text="Денежный журнал",callback_data="owner:ledger:1")],
     ])
     return "\n".join(lines),kb
+
+
+async def sales_screen(period="30"):
+    stats=await growth.analytics(period)
+    states=stats["states"]
+    good,amount=states.get("granted",(0,0))
+    refunded=sum(states.get(k,(0,0))[1] for k in ("refunded","refunded_review"))
+    pending=sum(states.get(k,(0,0))[0] for k in ("needs_refund","refund_pending","refunded_review"))
+    lines=[section_title("Продажи Stars"),"Период: "+{"7":"7 дней","30":"30 дней","all":"Всё время"}[period]+" · UTC","",
+        f"Оплаченные и не возвращённые покупки: <b>{good} · {amount} XTR</b>",
+        f"Покупателей: {stats['buyers']} · продлений: {stats['renewals']}",
+        f"Возвращено по покупкам периода: {refunded} XTR",
+        f"Требуют проверки: {pending}","",
+        *[f"{code}: {n} · {total} XTR" for code,n,total in stats["tiers"]],
+        "","<i>По дате исходной покупки и текущему статусу. Только публичные счета, без пилота. Не баланс Telegram и не чистая прибыль.</i>"]
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=("✓ " if period==k else "")+label,callback_data="owner:sales:"+k) for k,label in (("7","7 дней"),("30","30 дней"),("all","Всё время"))],
+        [InlineKeyboardButton(text="Реальные операции",callback_data="owner:sl:home")]])
+    return "\n".join(lines),kb
+
+
+@dp.message(Command("admin_sales"))
+async def admin_sales(message: Message):
+    if await require_owner(message):
+        parts=(message.text or "").split()
+        period=parts[1] if len(parts)==2 else "30"
+        if period not in {"7","30","all"}:
+            await message.answer("/admin_sales 7/30/all")
+            return
+        text,kb=await sales_screen(period)
+        await message.answer(text,reply_markup=kb)
 
 
 async def ledger_screen(page=1):
@@ -2319,8 +2365,16 @@ async def referral_admin_text():
                    COALESCE(SUM(reward_days),0) FROM referral_invites
         """)
         count, owners, rewarded, days = await cur.fetchone()
-    return (section_title("Приглашения") + f"\n\nРегистрации: <b>{count}</b>\nПригласившие: {owners}"
-            f"\nС бонусом: {rewarded}\nБез бонуса: {count-rewarded}\nНачислено дней: {days}")
+    rewards=await growth.counts()
+    text=(section_title("Приглашения") + f"\n\nДоступных бонусов: {rewards.get('available',0)} · использовано: {rewards.get('used',0)} · на проверке: {rewards.get('review',0)} · отозвано: {rewards.get('revoked',0)}\nРегистрации: <b>{count}</b>\nПригласившие: {owners}"
+            f"\nС историческим начислением: {rewarded}\nБез начисления: {count-rewarded}\nИсторически начислено дней: {days}")
+    review=await growth.review_rows()
+    if review:
+        text+="\n\n<b>Ручная проверка (до 10)</b>"
+        for inviter,invited,source,applied in review:
+            text+=f"\nПригласивший {inviter} · друг {invited}\nИсточник: <code>{escape(source)}</code>\nПрименён: <code>{escape(applied or '—')}</code>"
+    return text
+
 
 
 @dp.callback_query(F.data.startswith("owner:"))
@@ -2345,6 +2399,12 @@ async def owner_menu_handler(callback: CallbackQuery):
         page=admin_number(action.split(":",1)[1],1000000)
         if page:
             text,kb=await audit_screen(page)
+            await edit_screen(callback,text,kb)
+        return
+    if action.startswith("sales:"):
+        period=action.split(":",1)[1]
+        if period in {"7","30","all"}:
+            text,kb=await sales_screen(period)
             await edit_screen(callback,text,kb)
         return
     if action == "finance":
@@ -2756,6 +2816,7 @@ async def main():
     os.umask(0o077)
     await init_db()
     await stars_live.init()
+    await growth.init()
     extra_tasks = []
     worker = None
     notices_task = None
@@ -2772,14 +2833,15 @@ async def main():
                 await vpn_service.initialize()
                 worker = asyncio.create_task(vpn_service.worker())
                 extra_tasks.append(asyncio.create_task(vpn_service.health_worker()))
-                owner_id = security.configured_owner()
-                extra_tasks.append(asyncio.create_task(monitoring.notification_worker(bot, owner_id, set(servers))))
                 logger.info("Интеграция 3X-UI включена.")
             else:
                 logger.info("Интеграция 3X-UI отключена в .env.")
-        if os.getenv("NOTIFICATIONS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}:
+        if os.getenv("NOTIFICATIONS_ENABLED", "true").strip().lower() in {"1", "true", "yes"}:
             notices_task = asyncio.create_task(notice_worker(bot))
             logger.info("Уведомления о подписках NordKey включены.")
+        extra_tasks.append(asyncio.create_task(monitoring.notification_worker(
+            bot,security.configured_owner(),set(vpn_service.servers) if vpn_service else set())))
+        extra_tasks.append(asyncio.create_task(growth.worker()))
         referral_task = asyncio.create_task(referral_notice_worker(bot))
         logger.info("Реферальные уведомления NordKey включены.")
         extra_tasks.append(asyncio.create_task(ops.backup_worker()))

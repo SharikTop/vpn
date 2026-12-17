@@ -117,7 +117,7 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
         self.assert_live_unchanged()
 
     async def test_bot_owner_guard(self):
-        with patch.dict(os.environ,{"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi","ADMIN_TELEGRAM_ID":"123"}):
+        with patch.dict(os.environ,{"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi","ADMIN_TELEGRAM_ID":"123","NORDKEY_STARS_DEMO_ENABLED":"true"}):
             import bot
             def msg(uid,kind="private"):
                 return SimpleNamespace(from_user=SimpleNamespace(id=uid),
@@ -134,7 +134,7 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
             status=m.answer.call_args.args[0]
             self.assertIn("STANDARD — <b>200 ⭐</b>",status)
             self.assertIn("PREMIUM — <b>1000 ⭐</b>",status)
-            self.assertIn("Рабочие онлайн-платежи: отключены",status)
+            self.assertIn("Публичные покупки закрыты",status)
             await bot.admin_stars_demo_handler(m)
             self.assertIn("ДЕМО",m.answer.call_args.args[0])
             self.assertTrue(demo.path().exists())
