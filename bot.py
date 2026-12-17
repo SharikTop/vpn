@@ -24,10 +24,14 @@ from database.db import (
     get_balance,
     get_transactions,
     get_tariffs,
-    get_tariff,
     get_active_subscription,
     get_subscription_devices,
-    purchase_tariff,
+    create_purchase_intent,
+    confirm_purchase,
+    cancel_purchase_intent,
+    PurchaseConfirmationError,
+    PurchaseAlreadyConfirmedError,
+    PURCHASE_CONFIRM_MINUTES,
     has_used_start,
     StartAlreadyUsedError,
     PAID_TARIFF_CODES,
@@ -434,11 +438,12 @@ def get_tariffs_text(tariffs: list[dict], used_start: bool = False) -> str:
     return section_title(tr('Тарифы')) + "\n\n" + "\n\n".join(cards)
 
 
-def tariff_confirm_keyboard(tariff_code: str) -> InlineKeyboardMarkup:
+def tariff_confirm_keyboard(tariff_code: str, token: str) -> InlineKeyboardMarkup:
     action = tr('Активировать бесплатно') if tariff_code == "START" else tr('Подтвердить покупку')
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=action, callback_data=f"tariff:buy:{tariff_code}")],
-        [InlineKeyboardButton(text=tr('‹ К тарифам'), callback_data="tariff:list"), menu_button()],
+        [InlineKeyboardButton(text=action, callback_data=f"tariff:buy:{token}")],
+        [InlineKeyboardButton(text=tr("‹ Отменить","‹ Cancel"), callback_data=f"tariff:cancel:{token}"),
+         InlineKeyboardButton(text=tr("‹ Главное меню"), callback_data=f"tariff:cancelhome:{token}")],
     ])
 
 
@@ -612,54 +617,60 @@ async def tariff_list_handler(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("tariff:select:"))
 async def tariff_select_handler(callback: CallbackQuery):
-    """Показывает подробности и запрашивает подтверждение покупки."""
-    tariff_code = callback.data.split(":", 2)[2].upper()
-    tariff = await get_tariff(tariff_code)
-
-    if tariff is None or not tariff.get("is_active", 1):
-        await callback.answer(tr('Этот тариф сейчас недоступен.'), show_alert=True)
+    """Persist an offer with exact terms before displaying its confirmation."""
+    tariff_code = callback.data.split(":",2)[2].upper()
+    try:
+        intent = await create_purchase_intent(callback.from_user.id,tariff_code)
+    except StartAlreadyUsedError as error:
+        await callback.answer(safe_error(error,"The START plan can only be used once."),show_alert=True)
         return
-
-    if tariff_code == "START" and await has_used_start(callback.from_user.id):
-        await callback.answer(safe_error(StartAlreadyUsedError(), "The START plan can only be used once."), show_alert=True)
+    except ValueError as error:
+        await callback.answer(safe_error(error,"This plan is unavailable. Check your subscription."),show_alert=True)
         return
+    except Exception:
+        logger.error("Ошибка подготовки подтверждения покупки.")
+        await callback.answer(tr("Не удалось открыть тариф. Повтори позже.",
+                                 "Could not open this plan. Please try again."),show_alert=True)
+        return
+    description = tariff_description(intent["tariff"])
+    if intent["active"] and intent["active"][1] == "START" and tariff_code in PAID_TARIFF_CODES:
+        description += tr("\n\n⚠️ Оставшиеся дни START не переносятся. Платный тариф начнёт действовать сразу после покупки.")
+    description += tr(
+        "\n\n<i>Подтверждение одноразовое, действует до {} минут. Для следующего продления открой тариф заново.</i>".format(PURCHASE_CONFIRM_MINUTES),
+        "\n\n<i>This confirmation is single-use and valid for up to {} minutes. Reopen the plan for another renewal.</i>".format(PURCHASE_CONFIRM_MINUTES))
+    await edit_screen(callback,description,tariff_confirm_keyboard(tariff_code,intent["token"]))
+    await callback.answer()
 
-    active_subscription = await get_active_subscription(callback.from_user.id)
-    if active_subscription and active_subscription["tariff_code"] != tariff_code:
-        if not (
-            active_subscription["tariff_code"] == "START"
-            and tariff_code in PAID_TARIFF_CODES
-        ):
-            await callback.answer(
-                tr('У тебя уже есть активная подписка другого тарифа. Смена тарифа пока недоступна.'),
-                show_alert=True
-            )
-            return
 
-    description = tariff_description(tariff)
-    if (
-        active_subscription
-        and active_subscription["tariff_code"] == "START"
-        and tariff_code in PAID_TARIFF_CODES
-    ):
-        description += (
-            tr('\n\n⚠️ Оставшиеся дни START не переносятся. Платный тариф начнёт действовать сразу после покупки.')
-        )
-
-    await edit_screen(callback, description, tariff_confirm_keyboard(tariff_code))
+@dp.callback_query(F.data.startswith("tariff:cancel:") | F.data.startswith("tariff:cancelhome:"))
+async def tariff_cancel_handler(callback: CallbackQuery):
+    _,action,token = callback.data.split(":",2)
+    await cancel_purchase_intent(callback.from_user.id,token)
+    if action == "cancelhome":
+        text,keyboard = await get_home_text(callback.from_user.id),main_inline_keyboard()
+    else:
+        text,keyboard = await tariff_screen(callback.from_user.id)
+    await edit_screen(callback,text,keyboard)
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("tariff:buy:"))
 async def tariff_purchase_handler(callback: CallbackQuery):
     """Покупает тариф через атомарную функцию базы данных."""
-    tariff_code = callback.data.split(":", 2)[2].upper()
+    token = callback.data.split(":",2)[2]
 
     try:
-        purchase = await purchase_tariff(
-            telegram_id=callback.from_user.id,
-            tariff_code=tariff_code
-        )
+        purchase = await confirm_purchase(callback.from_user.id,token)
+    except PurchaseAlreadyConfirmedError:
+        # Do not overwrite the successful key/subscription screen when a
+        # concurrent duplicate click arrives after the original commit.
+        await callback.answer(tr("Эта покупка уже подтверждена. Повторного списания нет.",
+                                 "This purchase was already confirmed. No additional charge."),show_alert=True)
+        return
+    except PurchaseConfirmationError as error:
+        await callback.answer(safe_error(error,"Confirmation expired or terms changed. Reopen the plan."),
+                              show_alert=True)
+        return
     except StartAlreadyUsedError as error:
         await callback.answer(safe_error(error, "The START plan can only be used once."), show_alert=True)
         return
@@ -685,10 +696,11 @@ async def tariff_purchase_handler(callback: CallbackQuery):
         await callback.answer(tr('Покупка не выполнена.'), show_alert=True)
         return
     except Exception:
-        logger.exception("Ошибка при покупке тарифа %s пользователем %s", tariff_code, callback.from_user.id)
+        logger.error("Ошибка подтверждения покупки для user=%s",callback.from_user.id)
         await edit_screen(
             callback,
-            tr('❌ Произошла техническая ошибка. Средства не должны быть списаны. Попробуй ещё раз позже.'),
+            tr("❌ Не удалось подтвердить результат покупки. Проверь подписку и историю операций. Не покупай повторно, пока результат не ясен.",
+               "❌ Could not confirm the purchase result. Check your subscription and transaction history before buying again."),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=tr('‹ К тарифам'), callback_data="tariff:list")],
                 [menu_button()],

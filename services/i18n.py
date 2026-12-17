@@ -32,6 +32,10 @@ class UserLanguageMiddleware(BaseMiddleware):
             language.reset(token)
 
 EN = {
+    'Подтверждение устарело. Открой тариф заново.': 'Confirmation expired. Reopen the plan.',
+    'Условия покупки изменились. Открой тариф заново.': 'Purchase terms changed. Reopen the plan.',
+    'Эта покупка уже подтверждена. Повторного списания нет.': 'This purchase was already confirmed. No additional charge.',
+
     'Неизвестно': 'Unknown',
     'ГБ': 'GB',
     'МБ': 'MB',

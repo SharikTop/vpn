@@ -229,8 +229,11 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
             message=SimpleNamespace(from_user=SimpleNamespace(id=123),answer=AsyncMock(),chat=SimpleNamespace(type="private"))
             await bot.menu_handler(message)
             self.assertIsInstance(message.answer.await_args_list[0].kwargs["reply_markup"],ReplyKeyboardRemove)
-            callback=SimpleNamespace(data="tariff:buy:START",from_user=SimpleNamespace(id=123),
+            callback=SimpleNamespace(data="tariff:select:START",from_user=SimpleNamespace(id=123),
                 answer=AsyncMock(),message=SimpleNamespace(chat=SimpleNamespace(type="private"),edit_text=AsyncMock()))
+            await bot.tariff_select_handler(callback)
+            keyboard=callback.message.edit_text.await_args.kwargs["reply_markup"]
+            callback.data=keyboard.inline_keyboard[0][0].callback_data
             await bot.tariff_purchase_handler(callback)
             text=callback.message.edit_text.await_args.args[0]
             self.assertIn("vless://",text)

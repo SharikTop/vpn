@@ -1,5 +1,6 @@
 
 import logging
+import json
 import re
 import uuid
 
@@ -27,6 +28,7 @@ SUBSCRIPTION_DURATION_DAYS = 30
 # Используем двоичные гигабайты: 10 * 1024^3 байт.
 START_TRAFFIC_LIMIT = 10 * 1024 ** 3
 PAID_TARIFF_CODES = frozenset({"STANDARD", "PREMIUM"})
+PURCHASE_CONFIRM_MINUTES = 10
 
 
 class StartAlreadyUsedError(ValueError):
@@ -34,6 +36,14 @@ class StartAlreadyUsedError(ValueError):
 
     def __init__(self) -> None:
         super().__init__("Бесплатный тариф START можно активировать только один раз.")
+
+
+class PurchaseConfirmationError(ValueError):
+    """Missing, expired, cancelled or stale confirmation. No charge."""
+
+
+class PurchaseAlreadyConfirmedError(PurchaseConfirmationError):
+    """This exact confirmation has already committed successfully."""
 
 
 # ==========================================
@@ -320,6 +330,31 @@ async def init_db() -> None:
             CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_subscription
             ON subscriptions (telegram_id)
             WHERE status = 'active'
+        """)
+
+        # Одноразовые подтверждения покупок. Состояние и финансовая операция
+        # фиксируются одной транзакцией; повторный callback не списывает деньги.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS purchase_intents (
+                token TEXT PRIMARY KEY,
+                telegram_id INTEGER NOT NULL REFERENCES users(telegram_id),
+                tariff_code TEXT NOT NULL REFERENCES tariffs(code),
+                quote_json TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('pending','completed','cancelled')),
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                completed_at TEXT,
+                subscription_id INTEGER,
+                result_expires_at TEXT
+            )
+        """)
+        await db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_purchase_one_pending
+            ON purchase_intents(telegram_id) WHERE state='pending'
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_purchase_expiry
+            ON purchase_intents(state, expires_at)
         """)
 
         # Пожизненная история активации START по telegram_id.
@@ -866,12 +901,105 @@ async def has_used_start(telegram_id: int) -> bool:
         return await cursor.fetchone() is not None
 
 
+async def _purchase_quote(conn, telegram_id: int, tariff_code: str, now: str) -> dict:
+    """Price/terms + current active subscription, evaluated under the write lock."""
+    cur = await conn.execute("""
+        SELECT code,name,price,duration_days,device_limit,traffic_limit_bytes,server_access
+        FROM tariffs WHERE code=? AND is_active=1
+    """, (tariff_code,))
+    row = await cur.fetchone()
+    if not row:
+        raise ValueError("Тариф не найден или отключён.")
+    tariff = dict(zip(("code","name","price","duration_days","device_limit",
+                      "traffic_limit_bytes","server_access"), row))
+    cur = await conn.execute("SELECT 1 FROM users WHERE telegram_id=?", (telegram_id,))
+    if not await cur.fetchone():
+        raise ValueError("Пользователь не найден.")
+    if tariff_code == "START":
+        cur = await conn.execute("SELECT 1 FROM start_activations WHERE telegram_id=?", (telegram_id,))
+        if await cur.fetchone():
+            raise StartAlreadyUsedError()
+    cur = await conn.execute("""
+        SELECT id,tariff_code,expires_at FROM subscriptions
+        WHERE telegram_id=? AND status='active' AND expires_at>?
+    """, (telegram_id, now))
+    active = await cur.fetchone()
+    if active and active[1] != tariff_code and not (
+        active[1] == "START" and tariff_code in PAID_TARIFF_CODES
+    ):
+        raise ValueError("У тебя уже действует другой тариф. Смена тарифа пока не поддерживается.")
+    return {"tariff": tariff, "active": list(active) if active else None}
+
+
+def _encode_quote(quote: dict) -> str:
+    return json.dumps(quote, sort_keys=True, ensure_ascii=False, separators=(",",":"))
+
+
+async def create_purchase_intent(telegram_id: int, tariff_code: str) -> dict:
+    """Only one pending confirmation per user. Repeated selection reuses it
+    for the same unchanged offer; selecting another offer invalidates it.
+    """
+    tariff_code = tariff_code.upper()
+    async with db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        now = get_current_time()
+        quote = await _purchase_quote(conn, telegram_id, tariff_code, now)
+        encoded = _encode_quote(quote)
+        cur = await conn.execute("""
+            SELECT token,quote_json,expires_at FROM purchase_intents
+            WHERE telegram_id=? AND state='pending'
+        """, (telegram_id,))
+        prior = await cur.fetchone()
+        if prior and prior[1] == encoded and prior[2] > now:
+            await conn.commit()
+            return {"token": prior[0], "expires_at": prior[2], **quote}
+        # Expired/cancelled confirmations have no financial effect. Keep
+        # completed receipts permanently; clean up old unused offers.
+        await conn.execute("""
+            DELETE FROM purchase_intents
+            WHERE state IN ('pending','cancelled') AND expires_at<=?
+        """, (now,))
+        await conn.execute("""
+            UPDATE purchase_intents SET state='cancelled'
+            WHERE telegram_id=? AND state='pending'
+        """, (telegram_id,))
+        token = uuid.uuid4().hex
+        expires = (datetime.fromisoformat(now)+timedelta(minutes=PURCHASE_CONFIRM_MINUTES)).isoformat(timespec="seconds")
+        await conn.execute("""
+            INSERT INTO purchase_intents(token,telegram_id,tariff_code,quote_json,state,created_at,expires_at)
+            VALUES(?,?,?,?,'pending',?,?)
+        """, (token,telegram_id,tariff_code,encoded,now,expires))
+        await conn.commit()
+        return {"token":token,"expires_at":expires,**quote}
+
+
+async def cancel_purchase_intent(telegram_id: int, token: str) -> bool:
+    async with db_connection() as conn:
+        cur = await conn.execute("""
+            UPDATE purchase_intents SET state='cancelled'
+            WHERE token=? AND telegram_id=? AND state='pending'
+        """, (token,telegram_id))
+        await conn.commit()
+        return cur.rowcount == 1
+
+
+async def confirm_purchase(telegram_id: int, token: str) -> dict:
+    """Public callback entry point, always requires an owned one-time token."""
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{32}",token):
+        raise PurchaseConfirmationError("Подтверждение устарело. Открой тариф заново.")
+    return await purchase_tariff(telegram_id, intent_token=token)
+
+
 async def purchase_tariff(
     telegram_id: int,
-    tariff_code: str
+    tariff_code: str | None = None,
+    *,
+    intent_token: str | None = None,
 ) -> dict:
     """
     Покупает тариф за внутренний баланс.
+    В Telegram требуется confirm_purchase с одноразовым intent_token;
+    прямой вызов с tariff_code оставлен внутренним операциям/тестам.
 
     START доступен только один раз за всё время по telegram_id.
     При переходе с START на платный тариф старая подписка отменяется,
@@ -890,13 +1018,40 @@ async def purchase_tariff(
     Для этого позже будет подключена 3X-UI.
     """
 
-    tariff_code = tariff_code.upper()
+    if intent_token is None:
+        if not isinstance(tariff_code, str):
+            raise PurchaseConfirmationError("Подтверждение устарело. Открой тариф заново.")
+        tariff_code = tariff_code.upper()
 
     async with db_connection() as db:
 
         try:
             await db.execute("BEGIN IMMEDIATE")
             current_time = get_current_time()
+
+            if intent_token is not None:
+                cursor = await db.execute("""
+                    SELECT tariff_code,state,expires_at,quote_json FROM purchase_intents
+                    WHERE token=? AND telegram_id=?
+                """, (intent_token,telegram_id))
+                intent = await cursor.fetchone()
+                if not intent:
+                    raise PurchaseConfirmationError("Подтверждение устарело. Открой тариф заново.")
+                if intent[1] == "completed":
+                    raise PurchaseAlreadyConfirmedError("Эта покупка уже подтверждена. Повторного списания нет.")
+                if intent[1] != "pending" or intent[2] <= current_time:
+                    raise PurchaseConfirmationError("Подтверждение устарело. Открой тариф заново.")
+                tariff_code = intent[0]
+                # Check changes to price, terms and subscription (renewal/promo/revoke)
+                # under the same transaction, before touching funds or START history.
+                try:
+                    current_quote = await _purchase_quote(db,telegram_id,tariff_code,current_time)
+                except StartAlreadyUsedError:
+                    raise
+                except ValueError:
+                    raise PurchaseConfirmationError("Условия покупки изменились. Открой тариф заново.") from None
+                if _encode_quote(current_quote) != intent[3]:
+                    raise PurchaseConfirmationError("Условия покупки изменились. Открой тариф заново.")
 
             # Проверяем наличие пользователя.
             cursor = await db.execute("""
@@ -1150,6 +1305,15 @@ async def purchase_tariff(
                     description,
                     current_time
                 ))
+
+            if intent_token is not None:
+                confirmed = await db.execute("""
+                    UPDATE purchase_intents
+                    SET state='completed',completed_at=?,subscription_id=?,result_expires_at=?
+                    WHERE token=? AND telegram_id=? AND state='pending'
+                """, (current_time,subscription_id,period_end,intent_token,telegram_id))
+                if confirmed.rowcount != 1:
+                    raise PurchaseConfirmationError("Подтверждение устарело. Открой тариф заново.")
 
             await db.commit()
 
