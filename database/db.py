@@ -148,6 +148,42 @@ async def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_referral_inviter ON referral_invites(inviter_id)
         """)
 
+        # Outbox: уведомление фиксируется в той же транзакции, что и событие.
+        # Создание триггеров не рассылает уведомления о старых регистрациях.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS referral_notices (
+                invited_id INTEGER NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('registered', 'rewarded')),
+                days INTEGER NOT NULL DEFAULT 0 CHECK(days >= 0),
+                created_at TEXT NOT NULL,
+                next_attempt_at TEXT NOT NULL,
+                processed_at TEXT,
+                PRIMARY KEY(invited_id, kind),
+                FOREIGN KEY(invited_id) REFERENCES referral_invites(invited_id)
+            )
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_referral_notices_pending
+            ON referral_notices(processed_at, next_attempt_at)
+        """)
+        await db.execute("""
+            CREATE TRIGGER IF NOT EXISTS notify_referral_registration
+            AFTER INSERT ON referral_invites
+            BEGIN
+                INSERT OR IGNORE INTO referral_notices(invited_id,kind,days,created_at,next_attempt_at)
+                VALUES (NEW.invited_id,'registered',0,NEW.created_at,NEW.created_at);
+            END
+        """)
+        await db.execute("""
+            CREATE TRIGGER IF NOT EXISTS notify_referral_reward
+            AFTER UPDATE OF qualified_at, awarded_at, reward_days ON referral_invites
+            WHEN NEW.qualified_at IS NOT NULL AND NEW.awarded_at IS NOT NULL AND NEW.reward_days > 0
+            BEGIN
+                INSERT OR IGNORE INTO referral_notices(invited_id,kind,days,created_at,next_attempt_at)
+                VALUES (NEW.invited_id,'rewarded',NEW.reward_days,NEW.awarded_at,NEW.awarded_at);
+            END
+        """)
+
         # ----------------------------------
         # ЗАЯВКИ НА ПОПОЛНЕНИЕ
         # ----------------------------------
@@ -2017,3 +2053,35 @@ async def get_referral_summary(telegram_id: int) -> dict | None:
         invited, rewarded, days = await cur.fetchone()
         await conn.commit()
         return {"token": token, "invited": invited, "rewarded": rewarded, "reward_days": days}
+
+
+async def get_pending_referral_notices(limit: int = 50) -> list[dict]:
+    async with db_connection() as conn:
+        conn.row_factory = aiosqlite.Row
+        cur = await conn.execute("""
+            SELECT n.invited_id, n.kind, n.days, r.inviter_id
+            FROM referral_notices n JOIN referral_invites r ON r.invited_id=n.invited_id
+            WHERE n.processed_at IS NULL AND n.next_attempt_at <= ?
+            ORDER BY n.created_at, n.invited_id, n.kind LIMIT ?
+        """, (get_current_time(), limit))
+        return [dict(row) for row in await cur.fetchall()]
+
+
+async def finish_referral_notice(notice: dict) -> None:
+    async with db_connection() as conn:
+        await conn.execute("""
+            UPDATE referral_notices SET processed_at=?
+            WHERE invited_id=? AND kind=? AND processed_at IS NULL
+        """, (get_current_time(), notice["invited_id"], notice["kind"]))
+        await conn.commit()
+
+
+async def retry_referral_notice(notice: dict, delay_seconds: int = 60) -> None:
+    next_at = (datetime.fromisoformat(get_current_time()) +
+               timedelta(seconds=max(1, delay_seconds))).isoformat(timespec="seconds")
+    async with db_connection() as conn:
+        await conn.execute("""
+            UPDATE referral_notices SET next_attempt_at=?
+            WHERE invited_id=? AND kind=? AND processed_at IS NULL
+        """, (next_at, notice["invited_id"], notice["kind"]))
+        await conn.commit()

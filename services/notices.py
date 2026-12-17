@@ -53,3 +53,52 @@ async def notice_worker(bot) -> None:
         except Exception:
             logger.warning("NordKey: временная ошибка фоновых уведомлений.")
         await asyncio.sleep(60)
+
+
+def referral_notice_text(notice: dict) -> str:
+    if notice["kind"] == "rewarded":
+        return (
+            "<b>NORDKEY / Приглашения</b>\n\n"
+            "🎁 <b>Бонус начислен!</b>\n\n"
+            f"Друг совершил первую подтверждённую покупку. Твой бонус: <b>+{notice['days']} дн.</b>"
+        )
+    return (
+        "<b>NORDKEY / Приглашения</b>\n\n"
+        "👋 <b>У тебя новое приглашение!</b>\n\n"
+        "Новый пользователь зарегистрировался в NordKey по твоей ссылке.\n\n"
+        "Бонусные дни полагаются после первой реальной покупки."
+    )
+
+
+async def send_referral_notices(bot, *, pause: float = 0.1) -> int:
+    sent = 0
+    for notice in await db.get_pending_referral_notices():
+        try:
+            await bot.send_message(
+                notice["inviter_id"], referral_notice_text(notice),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="Мои приглашения", callback_data="profile:referral")]
+                ]),
+            )
+        except TelegramRetryAfter as error:
+            await db.retry_referral_notice(notice, delay_seconds=error.retry_after)
+            break
+        except (TelegramForbiddenError, TelegramBadRequest):
+            await db.finish_referral_notice(notice)
+        except Exception:
+            logger.warning("NordKey: не удалось отправить реферальное уведомление.")
+            await db.retry_referral_notice(notice)
+        else:
+            await db.finish_referral_notice(notice)
+            sent += 1
+        await asyncio.sleep(pause)
+    return sent
+
+
+async def referral_notice_worker(bot) -> None:
+    while True:
+        try:
+            await send_referral_notices(bot)
+        except Exception:
+            logger.warning("NordKey: временная ошибка реферальных уведомлений.")
+        await asyncio.sleep(10)

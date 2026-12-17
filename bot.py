@@ -45,7 +45,7 @@ from database.db import (
 
 from services.xui import XUIConfig, XUIClient, XUIError, reality_link
 from services.vpn import VPNService
-from services.notices import notice_worker
+from services.notices import notice_worker, referral_notice_worker
 
 from keyboards.inline import (
     balance_keyboard,
@@ -375,21 +375,26 @@ async def get_profile_text(telegram_id: int) -> str | None:
     name = escape(user["first_name"] or "Не указано")
     username = f"@{escape(user['username'])}" if user["username"] else "Не указан"
     subscription = await get_active_subscription(telegram_id)
-    status = (
-        f"🟢 {escape(subscription['tariff_name'])} · Активна"
-        if subscription else "⚪ Нет активной подписки"
-    )
+    if subscription:
+        status = (
+            f"🟢 <b>{escape(subscription['tariff_name'])}</b> · Активна\n"
+            f"До <b>{format_subscription_date(subscription['expires_at'])}</b>"
+            f" · {day_label(days_remaining(subscription['expires_at']))}"
+        )
+    else:
+        status = "⚪ Нет активной подписки"
     return (
         section_title("Профиль") + "\n\n"
-        f"<b>{name}</b>  ·  {username}\n\n"
-        f"Баланс\n<b>{format_money(user['balance'])}</b>\n\n"
-        "<blockquote>"
-        f"Подписка  {status}\n"
-        f"Telegram ID  <code>{telegram_id}</code>\n"
-        f"В NordKey с  {format_registration_date(user['created_at'])}"
-        "</blockquote>"
+        f"👤 <b>{name}</b>\n"
+        f"{username}\n\n"
+        "<blockquote>💳 <b>Баланс</b>\n"
+        f"<b>{format_money(user['balance'])}</b></blockquote>\n\n"
+        "<b>🛡 Подписка</b>\n"
+        f"{status}\n\n"
+        "<b>Аккаунт</b>\n"
+        f"Telegram ID: <code>{telegram_id}</code>\n"
+        f"В NordKey с {format_registration_date(user['created_at'])}"
     )
-
 
 # ==========================================
 # КОМАНДА /START
@@ -1234,6 +1239,7 @@ async def main():
     await init_db()
     worker = None
     notices_task = None
+    referral_task = None
     try:
         if os.getenv("XUI_CHECK_ONLY", "false").strip().lower() in {"1", "true", "yes"}:
             logger.info("XUI CHECK: режим диагностики; выдача ключей отключена.")
@@ -1249,8 +1255,14 @@ async def main():
         if os.getenv("NOTIFICATIONS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}:
             notices_task = asyncio.create_task(notice_worker(bot))
             logger.info("Уведомления о подписках NordKey включены.")
+        referral_task = asyncio.create_task(referral_notice_worker(bot))
+        logger.info("Реферальные уведомления NordKey включены.")
         await dp.start_polling(bot)
     finally:
+        if referral_task is not None:
+            referral_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await referral_task
         if notices_task is not None:
             notices_task.cancel()
             with suppress(asyncio.CancelledError):

@@ -461,6 +461,63 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("не начисляются", text)
             self.assertIn("https://t.me/share/url?", keyboard.inline_keyboard[0][0].url)
 
+    async def test_profile_layout_escapes_name_and_shows_expiry(self):
+        with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"}):
+            import bot
+        await db.register_user(123, "testname", "<Nord>")
+        await db.purchase_tariff(123, "STANDARD")
+        text = await bot.get_profile_text(123)
+        self.assertIn("&lt;Nord&gt;", text)
+        self.assertIn("@testname", text)
+        self.assertIn("💳 <b>Баланс</b>", text)
+        self.assertIn("STANDARD", text)
+        self.assertIn("16.01.2027", text)
+        self.assertIn("<code>123</code>", text)
+        self.assertIn("🎁 Пригласить друга", bot.balance_keyboard().inline_keyboard[1][0].text)
+
+    async def test_referral_notice_registration_dedupe_and_future_reward(self):
+        from services.notices import send_referral_notices
+        ref = (await db.get_referral_summary(123))["token"]
+        await db.register_user(456, "friend", "Friend", ref)
+        await db.register_user(456, "friend", "Friend", ref)
+        await db.init_db()
+        sender = SimpleNamespace(send_message=AsyncMock())
+        self.assertEqual(await send_referral_notices(sender, pause=0), 1)
+        self.assertEqual(sender.send_message.await_args.args[0], 123)
+        self.assertIn("зарегистрировался", sender.send_message.await_args.args[1])
+        self.assertNotIn("friend", sender.send_message.await_args.args[1])
+        self.assertEqual(await send_referral_notices(sender, pause=0), 0)
+        # Имитация будущего подтверждения реальной покупки, не начисление в live.
+        now = db.get_current_time()
+        async with db.db_connection() as conn:
+            await conn.execute("UPDATE referral_invites SET qualified_at=?,awarded_at=?,reward_days=3 WHERE invited_id=456", (now, now))
+            await conn.commit()
+        self.assertEqual(await send_referral_notices(sender, pause=0), 1)
+        self.assertIn("Бонус начислен", sender.send_message.await_args.args[1])
+        self.assertIn("+3", sender.send_message.await_args.args[1])
+        self.assertEqual(await send_referral_notices(sender, pause=0), 0)
+        async with db.db_connection() as conn:
+            await conn.execute("UPDATE referral_invites SET reward_days=3 WHERE invited_id=456")
+            await conn.commit()
+        self.assertEqual(await send_referral_notices(sender, pause=0), 0)
+
+    async def test_referral_notice_retry_and_no_backfill(self):
+        from services.notices import send_referral_notices
+        ref = (await db.get_referral_summary(123))["token"]
+        async with db.db_connection() as conn:
+            await conn.execute("DROP TRIGGER notify_referral_registration")
+            await conn.commit()
+        await db.register_user(456, None, "Old", ref)
+        await db.init_db()
+        self.assertEqual(await db.get_pending_referral_notices(), [])
+        await db.register_user(789, None, "New", ref)
+        sender = SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError("test")))
+        self.assertEqual(await send_referral_notices(sender, pause=0), 0)
+        self.assertEqual(await db.get_pending_referral_notices(), [])
+        self.now += timedelta(seconds=60)
+        sender.send_message.side_effect = None
+        self.assertEqual(await send_referral_notices(sender, pause=0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
