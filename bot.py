@@ -53,7 +53,7 @@ from services.notices import notice_worker, referral_notice_worker
 from services import operations as ops
 from services import servers as registry
 from services.i18n import tr, english, language, safe_error, UserLanguageMiddleware
-from services import info, monitoring, finance, security, readiness, visual, encrypted_backup
+from services import info, monitoring, finance, security, readiness, visual, encrypted_backup, stars_demo_ui
 from services.ratelimit import RateLimitMiddleware
 from database.db import set_user_language
 
@@ -1199,6 +1199,7 @@ async def admin_handler(message: Message):
         "/admin_status — состояние сервиса",
         "/admin_finance — финансовая аналитика",
         "/admin_stars — состояние платежей Stars",
+        "/admin_stars_demo — закрытое демо Stars",
         "/admin_security — безопасность",
         "/admin_audit — журнал действий",
         "/admin_preflight — готовность к запуску",
@@ -1220,6 +1221,7 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="Безопасность", callback_data="owner:security")],
         [InlineKeyboardButton(text="Готовность к запуску", callback_data="owner:preflight"),
          InlineKeyboardButton(text="Оформление", callback_data="owner:visual")],
+        [stars_demo_ui.btn("⭐ Stars · демо","home")],
     ]))
 
 
@@ -1432,10 +1434,46 @@ async def pay_support_handler(message: Message):
 async def admin_stars_status(message: Message):
     if await require_owner(message):
         await message.answer(section_title("Оплата Stars")+"\n\n"
-                             "Режим: отдельный тестовый бот.\n"
+                             "Режим: закрытая демонстрация для владельца.\n"
                              "Рабочие онлайн-платежи: отключены.\n"
-                             "Тестовые XTR не связаны с балансами ₽ и текущими VPN-ключами.\n"
-                             "Инструкция: UPDATE_3.0.md. Реальные продажи — после юридической проверки и утверждения цен.")
+                             "Демо-XTR не связаны с балансами ₽ и текущими VPN-ключами.\n"
+                             "Отдельный тестовый бот сохранён. Реальные продажи — после проверки и утверждения цен.",
+                             reply_markup=stars_demo_ui.kb([stars_demo_ui.btn("Открыть демо ⭐","home")]))
+
+
+_stars_demo_lock=asyncio.Lock()
+
+
+@dp.message(Command("admin_stars_demo"))
+async def admin_stars_demo_handler(message: Message):
+    if not await require_owner(message):
+        return
+    try:
+        async with _stars_demo_lock:
+            text,kb=await stars_demo_ui.dashboard(message.from_user.id)
+        await message.answer(text,reply_markup=kb)
+    except Exception:
+        logger.warning("Не удалось открыть демо Stars.")
+        await message.answer("Демо недоступно. Рабочие данные не затронуты.")
+
+
+@dp.callback_query(F.data.startswith(stars_demo_ui.PREFIX))
+async def admin_stars_demo_callback(callback: CallbackQuery):
+    if not security.private_actor(callback) or not is_owner(callback.from_user.id):
+        await callback.answer("Недоступно.",show_alert=True)
+        return
+    try:
+        async with _stars_demo_lock:
+            text,kb=await stars_demo_ui.dispatch(callback.from_user.id,callback.data[len(stars_demo_ui.PREFIX):])
+    except ValueError as exc:
+        await callback.answer(str(exc),show_alert=True)
+        return
+    except Exception:
+        logger.warning("Ошибка демонстрации Stars.")
+        await callback.answer("Ошибка демо. Проверь историю; рабочие данные не затронуты.",show_alert=True)
+        return
+    await callback.answer()
+    await edit_screen(callback,text,kb)
 
 
 @dp.message(Command("admin_preflight"))

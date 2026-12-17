@@ -1,6 +1,7 @@
 """XTR payment ledger for the isolated Telegram test bot.
 
-No production entry point. No ruble wallet entries, no real VPN calls.
+Used by the standalone Telegram TEST bot or by the owner-only demo with an
+explicit independent SQLite connection. No ruble wallet or real VPN calls.
 All grants and receipts are committed in the same SQLite transaction.
 """
 import re
@@ -12,8 +13,8 @@ TEST_PRICES = {"STANDARD": 1, "PREMIUM": 5}
 PAYLOAD_PREFIX = "nk_stars_test_"
 
 
-async def init():
-    async with db.db_connection() as c:
+async def init(*, connect=None):
+    async with (connect or db.db_connection)() as c:
         await c.executescript("""
         CREATE TABLE IF NOT EXISTS stars_orders (
             token TEXT PRIMARY KEY,
@@ -58,11 +59,11 @@ def decode(payload):
     return None
 
 
-async def create_order(uid, plan):
+async def create_order(uid, plan, *, connect=None):
     if plan not in TEST_PRICES:
         raise ValueError("Недоступный тестовый тариф.")
     now=db.get_current_time()
-    async with db.db_connection() as c:
+    async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
         if await db.maintenance_enabled(c):
             raise ValueError("Техработы.")
@@ -84,12 +85,12 @@ async def create_order(uid, plan):
     return PAYLOAD_PREFIX+token,price
 
 
-async def approve(uid,payload,amount,currency,checkout_id):
+async def approve(uid,payload,amount,currency,checkout_id, *, connect=None):
     token=decode(payload)
     if not token or currency!="XTR" or type(amount) is not int or amount<=0 or not checkout_id:
         return False
     now=db.get_current_time()
-    async with db.db_connection() as c:
+    async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
         row=await _one(c,"SELECT telegram_id,tariff_code,amount,quote,state,expires_at,checkout_id FROM stars_orders WHERE token=?",(token,))
         if not row or row[0]!=uid or row[2]!=amount or row[5]<=now:
@@ -114,13 +115,13 @@ async def approve(uid,payload,amount,currency,checkout_id):
         return True
 
 
-async def receive(uid,payload,amount,currency,charge,recurring=False):
+async def receive(uid,payload,amount,currency,charge,recurring=False, *, connect=None):
     """Call only for an authenticated Telegram successful_payment update."""
     if type(amount) is not int or amount<=0 or currency!="XTR" or not isinstance(charge,str) or not charge or len(charge)>512:
         raise ValueError("Unexpected payment")
     now=db.get_current_time()
     token=decode(payload)
-    async with db.db_connection() as c:
+    async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
         c.row_factory=None
         prior=await _one(c,"SELECT id,telegram_id,payload,amount,currency,state,period_end FROM stars_payments WHERE charge=?",(charge,))
@@ -172,22 +173,22 @@ async def receive(uid,payload,amount,currency,charge,recurring=False):
         return {"id":receipt,"state":state,"end":end,"duplicate":False}
 
 
-async def history(uid):
-    async with db.db_connection() as c:
+async def history(uid, *, connect=None):
+    async with (connect or db.db_connection)() as c:
         async with c.execute("""SELECT id,amount,state,created_at,period_end FROM stars_payments
             WHERE telegram_id=? ORDER BY rowid DESC LIMIT 10""",(uid,)) as cur:
             return await cur.fetchall()
 
 
-async def totals():
-    async with db.db_connection() as c:
+async def totals(*, connect=None):
+    async with (connect or db.db_connection)() as c:
         async with c.execute("SELECT state,COUNT(*),SUM(amount) FROM stars_payments GROUP BY state") as cur:
             return await cur.fetchall()
 
 
-async def begin_refund(uid, receipt):
+async def begin_refund(uid, receipt, *, connect=None):
     """Reserve refund before external call. Ambiguous results are NOT retried automatically."""
-    async with db.db_connection() as c:
+    async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
         row=await _one(c,"SELECT charge,state FROM stars_payments WHERE id=? AND telegram_id=?",(receipt,uid))
         if not row or row[1] not in ("granted","needs_refund"):
@@ -197,9 +198,9 @@ async def begin_refund(uid, receipt):
         return row[0]
 
 
-async def finish_refund(uid,charge,amount=None,payload=None):
+async def finish_refund(uid,charge,amount=None,payload=None, *, connect=None):
     """On confirmed Telegram refund only; revoke just the latest matching test period."""
-    async with db.db_connection() as c:
+    async with (connect or db.db_connection)() as c:
         await c.execute("BEGIN IMMEDIATE")
         row=await _one(c,"""SELECT id,state,subscription_id,period_id,period_start,period_end,extension,amount,payload
             FROM stars_payments WHERE charge=? AND telegram_id=?""",(charge,uid))
