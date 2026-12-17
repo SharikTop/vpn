@@ -1,5 +1,6 @@
 
 import logging
+import re
 import uuid
 
 from contextlib import asynccontextmanager
@@ -399,6 +400,40 @@ async def init_db() -> None:
         await db.execute("""
             CREATE INDEX IF NOT EXISTS idx_vpn_clients_enabled
             ON vpn_clients (telegram_id, enabled)
+        """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS admin_test_credits (
+                action_id TEXT PRIMARY KEY,
+                admin_id INTEGER NOT NULL,
+                telegram_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL CHECK(amount > 0),
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (telegram_id) REFERENCES users(telegram_id)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS promo_codes (
+                code TEXT PRIMARY KEY,
+                tariff_code TEXT NOT NULL CHECK(tariff_code IN ('STANDARD','PREMIUM')),
+                days INTEGER NOT NULL CHECK(days BETWEEN 1 AND 365),
+                max_uses INTEGER NOT NULL CHECK(max_uses BETWEEN 1 AND 10000),
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (tariff_code) REFERENCES tariffs(code)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS promo_redemptions (
+                code TEXT NOT NULL,
+                telegram_id INTEGER NOT NULL,
+                subscription_id INTEGER NOT NULL,
+                redeemed_at TEXT NOT NULL,
+                PRIMARY KEY (code, telegram_id),
+                FOREIGN KEY (code) REFERENCES promo_codes(code),
+                FOREIGN KEY (telegram_id) REFERENCES users(telegram_id),
+                FOREIGN KEY (subscription_id) REFERENCES subscriptions(id)
+            )
         """)
 
         # История сервисных уведомлений: продление создаёт новый ключ expiry.
@@ -1779,3 +1814,143 @@ async def get_admin_users(page: int = 1, page_size: int = 10) -> tuple[list[dict
             ORDER BY id DESC LIMIT ? OFFSET ?
         """, (page_size, (page - 1) * page_size))
         return [dict(row) for row in await cur.fetchall()], total
+
+
+def normalize_promo_code(value: str) -> str:
+    code = value.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code):
+        raise ValueError("Промокод: 3–32 латинских буквы, цифры, дефис или подчёркивание.")
+    return code
+
+
+async def admin_credit_test_balance(admin_id: int, telegram_id: int, amount: int, action_id: str) -> bool:
+    """Тестовое начисление без записи о реальном платеже; amount в копейках."""
+    validate_positive_integer(amount, "Сумма")
+    if amount > 1_000_000 or amount % 100 or not action_id:
+        raise ValueError("Тестовое начисление: от 1 до 10 000 целых рублей.")
+    async with db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            now = get_current_time()
+            cur = await conn.execute("SELECT 1 FROM users WHERE telegram_id=?", (telegram_id,))
+            if await cur.fetchone() is None:
+                raise ValueError("Пользователь не найден.")
+            cur = await conn.execute("""
+                INSERT INTO admin_test_credits (action_id, admin_id, telegram_id, amount, created_at)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(action_id) DO NOTHING
+            """, (action_id, admin_id, telegram_id, amount, now))
+            if cur.rowcount != 1:
+                await conn.rollback()
+                return False
+            await conn.execute("UPDATE users SET balance=balance+?, updated_at=? WHERE telegram_id=?",
+                               (amount, now, telegram_id))
+            await conn.execute("""
+                INSERT INTO transactions (telegram_id,transaction_type,amount,description,created_at)
+                VALUES (?, 'test_credit', ?, 'Тестовое начисление (не платёж)', ?)
+            """, (telegram_id, amount, now))
+            await conn.commit()
+            return True
+        except Exception:
+            await conn.rollback()
+            raise
+
+
+async def create_promo(code: str, tariff_code: str, days: int, max_uses: int) -> str:
+    code = normalize_promo_code(code)
+    tariff_code = tariff_code.upper()
+    if tariff_code not in PAID_TARIFF_CODES:
+        raise ValueError("Промокоды доступны только для STANDARD и PREMIUM.")
+    if not 1 <= days <= 365 or not 1 <= max_uses <= 10000:
+        raise ValueError("Дни: 1–365; активации: 1–10000.")
+    async with db_connection() as conn:
+        cur = await conn.execute("""
+            INSERT INTO promo_codes (code,tariff_code,days,max_uses,created_at)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(code) DO NOTHING
+        """, (code, tariff_code, days, max_uses, get_current_time()))
+        if cur.rowcount != 1:
+            raise ValueError("Такой промокод уже существует.")
+        await conn.commit()
+    return code
+
+
+async def list_promos(limit: int = 20) -> list[dict]:
+    async with db_connection() as conn:
+        conn.row_factory = aiosqlite.Row
+        cur = await conn.execute("""
+            SELECT p.*, (SELECT COUNT(*) FROM promo_redemptions r WHERE r.code=p.code) AS used
+            FROM promo_codes p ORDER BY created_at DESC, code LIMIT ?
+        """, (limit,))
+        return [dict(row) for row in await cur.fetchall()]
+
+
+async def disable_promo(code: str) -> bool:
+    code = normalize_promo_code(code)
+    async with db_connection() as conn:
+        cur = await conn.execute("UPDATE promo_codes SET enabled=0 WHERE code=? AND enabled=1", (code,))
+        await conn.commit()
+        return cur.rowcount == 1
+
+
+async def redeem_promo(telegram_id: int, code: str) -> dict:
+    """Одна активация кода на пользователя; все изменения атомарны."""
+    code = normalize_promo_code(code)
+    now = get_current_time()
+    async with db_connection() as conn:
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = await conn.execute("SELECT 1 FROM users WHERE telegram_id=?", (telegram_id,))
+            if await cur.fetchone() is None:
+                raise ValueError("Сначала отправь /start.")
+            cur = await conn.execute("""
+                SELECT p.*, t.traffic_limit_bytes
+                FROM promo_codes p JOIN tariffs t ON t.code=p.tariff_code
+                WHERE p.code=? AND p.enabled=1 AND t.is_active=1
+            """, (code,))
+            promo = await cur.fetchone()
+            if promo is None:
+                raise ValueError("Промокод недоступен.")
+            cur = await conn.execute("SELECT 1 FROM promo_redemptions WHERE code=? AND telegram_id=?", (code, telegram_id))
+            if await cur.fetchone() is not None:
+                raise ValueError("Ты уже активировал этот промокод.")
+            cur = await conn.execute("SELECT COUNT(*) FROM promo_redemptions WHERE code=?", (code,))
+            if (await cur.fetchone())[0] >= promo["max_uses"]:
+                raise ValueError("Лимит активаций промокода исчерпан.")
+            cur = await conn.execute("""
+                SELECT id, tariff_code, expires_at FROM subscriptions
+                WHERE telegram_id=? AND status='active'
+            """, (telegram_id,))
+            active = await cur.fetchone()
+            if active and active["expires_at"] <= now:
+                await conn.execute("UPDATE subscriptions SET status='expired',updated_at=? WHERE id=?", (now,active["id"]))
+                active = None
+            if active and active["tariff_code"] != promo["tariff_code"]:
+                if active["tariff_code"] != "START":
+                    raise ValueError("Промокод не подходит к текущему платному тарифу.")
+                await conn.execute("UPDATE subscriptions SET status='cancelled',updated_at=? WHERE id=?", (now,active["id"]))
+                active = None
+            period_start = active["expires_at"] if active else now
+            period_end = get_datetime_after_days(promo["days"], period_start)
+            if active:
+                subscription_id = active["id"]
+                await conn.execute("UPDATE subscriptions SET expires_at=?,updated_at=? WHERE id=?",
+                                   (period_end, now, subscription_id))
+            else:
+                cur = await conn.execute("""
+                    INSERT INTO subscriptions (telegram_id,tariff_code,status,started_at,expires_at,created_at,updated_at)
+                    VALUES (?, ?, 'active', ?, ?, ?, ?)
+                """, (telegram_id, promo["tariff_code"], now, period_end, now, now))
+                subscription_id = cur.lastrowid
+            await conn.execute("""
+                INSERT INTO subscription_periods (subscription_id,starts_at,ends_at,traffic_limit_bytes,traffic_used_bytes,created_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+            """, (subscription_id, period_start, period_end, promo["traffic_limit_bytes"], now))
+            await conn.execute("""
+                INSERT INTO promo_redemptions (code,telegram_id,subscription_id,redeemed_at)
+                VALUES (?, ?, ?, ?)
+            """, (code, telegram_id, subscription_id, now))
+            await conn.commit()
+            return {"tariff_code": promo["tariff_code"], "days": promo["days"], "expires_at": period_end}
+        except Exception:
+            await conn.rollback()
+            raise

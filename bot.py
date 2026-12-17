@@ -33,6 +33,11 @@ from database.db import (
     get_vpn_clients,
     get_admin_stats,
     get_admin_users,
+    admin_credit_test_balance,
+    create_promo,
+    list_promos,
+    disable_promo,
+    redeem_promo,
     get_vpn_pending_users,
 )
 
@@ -802,7 +807,13 @@ async def balance_history_handler(callback: CallbackQuery):
                 ""
             )
 
-            if transaction_type == "deposit":
+            if transaction_type == "test_credit":
+
+                operation_icon = "🧪"
+                operation_name = "Тестовое начисление (не платёж)"
+                amount_prefix = "+"
+
+            elif transaction_type == "deposit":
                 operation_icon = "🟢"
                 operation_name = "Пополнение"
                 amount_prefix = "+"
@@ -922,6 +933,10 @@ async def admin_handler(message: Message):
         "/admin_users — список пользователей",
         "/admin_user ID — карточка пользователя",
         "/admin_sync ID — синхронизировать доступ по базе",
+        "/admin_credit ID RUB CONFIRM — тестовый баланс (при включении)",
+        "/admin_promo CODE ТАРИФ ДНИ ЛИМИТ — создать промокод",
+        "/admin_promos — список промокодов",
+        "/admin_promo_off CODE — отключить код",
     ]
     await message.answer("\n".join(lines))
 
@@ -1029,6 +1044,95 @@ async def admin_sync_handler(message: Message):
         await message.answer("Временная ошибка синхронизации.")
     else:
         await message.answer("Синхронизация завершена. Срок и баланс не изменены.")
+
+
+@dp.message(Command("admin_credit"))
+async def admin_credit_handler(message: Message):
+    if not await require_owner(message):
+        return
+    if os.getenv("ADMIN_TEST_CREDIT_ENABLED", "false").strip().lower() not in {"1","true","yes"}:
+        await message.answer("Тестовые начисления отключены.")
+        return
+    args = (message.text or "").split()
+    uid = admin_number(args[1]) if len(args) == 4 else None
+    rubles = admin_number(args[2], 10000) if len(args) == 4 else None
+    if uid is None or rubles is None or args[3] != "CONFIRM":
+        await message.answer("Формат: /admin_credit ID РУБЛИ CONFIRM (1–10000). Только тестовые средства.")
+        return
+    try:
+        applied = await admin_credit_test_balance(message.from_user.id, uid, rubles*100,
+                                                 f"{message.from_user.id}:{message.message_id}")
+    except ValueError as error:
+        await message.answer(escape(str(error)))
+        return
+    await message.answer(f"Тестовый баланс +{rubles} ₽ начислен. Это не реальная оплата." if applied else "Команда уже обработана.")
+
+
+@dp.message(Command("admin_promo"))
+async def admin_promo_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    days = admin_number(args[3], 365) if len(args) == 5 else None
+    count = admin_number(args[4], 10000) if len(args) == 5 else None
+    if days is None or count is None:
+        await message.answer("Формат: /admin_promo CODE STANDARD ДНИ ЛИМИТ (или PREMIUM)")
+        return
+    try:
+        code = await create_promo(args[1], args[2], days, count)
+    except ValueError as error:
+        await message.answer(escape(str(error)))
+        return
+    await message.answer(f"Промокод <code>{escape(code)}</code> создан: {args[2].upper()}, {days} дн., до {count} активаций.")
+
+
+@dp.message(Command("admin_promos"))
+async def admin_promos_handler(message: Message):
+    if not await require_owner(message):
+        return
+    rows = await list_promos()
+    lines = [section_title("Промокоды"), "", "Последние 20 кодов:"]
+    for row in rows:
+        lines.append(f"<code>{escape(row['code'])}</code> · {row['tariff_code']} · {row['days']} дн. · {row['used']}/{row['max_uses']} · {'вкл.' if row['enabled'] else 'выкл.'}")
+    if not rows:
+        lines.append("Промокодов пока нет.")
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("admin_promo_off"))
+async def admin_promo_off_handler(message: Message):
+    if not await require_owner(message):
+        return
+    args = (message.text or "").split()
+    if len(args) != 2:
+        await message.answer("Формат: /admin_promo_off CODE")
+        return
+    try:
+        changed = await disable_promo(args[1])
+    except ValueError as error:
+        await message.answer(escape(str(error)))
+        return
+    await message.answer("Новые активации отключены; выданные дни сохраняются." if changed else "Код не найден или уже отключён.")
+
+
+@dp.message(Command("promo"))
+async def redeem_promo_handler(message: Message):
+    if message.chat.type != "private" or message.from_user is None:
+        return
+    args = (message.text or "").split()
+    if len(args) != 2:
+        await message.answer("Чтобы активировать промокод, отправь /promo КОД.")
+        return
+    try:
+        result = await redeem_promo(message.from_user.id, args[1])
+    except ValueError as error:
+        await message.answer(escape(str(error)))
+        return
+    # SQLite уже обновлена; VPN worker или кнопка ключа подхватит изменение.
+    await message.answer(
+        section_title("Промокод") + f"\n\n✓ <b>{result['tariff_code']}</b> · +{day_label(result['days'])}\nДоступ до {format_subscription_date(result['expires_at'])}\n\nПолучить обновлённый VPN-ключ можно по кнопке ниже.",
+        reply_markup=vpn_key_keyboard()
+    )
 
 
 async def check_xui_connection() -> None:

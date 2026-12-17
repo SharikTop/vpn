@@ -341,6 +341,76 @@ class XUITest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(service.sync_user.await_count, 1)
             self.assertEqual(message.answer.await_args.args[0], "Команда недоступна.")
 
+    async def test_test_credit_is_atomic_and_deduplicated(self):
+        before = await db.get_balance(123)
+        applied = await asyncio.gather(
+            db.admin_credit_test_balance(123, 123, 30000, "123:100"),
+            db.admin_credit_test_balance(123, 123, 30000, "123:100")
+        )
+        self.assertEqual(sorted(applied), [False, True])
+        self.assertEqual(await db.get_balance(123), before + 30000)
+        tx = await db.get_transactions(123)
+        self.assertEqual(tx[0]["transaction_type"], "test_credit")
+        async with db.db_connection() as conn:
+            cur = await conn.execute("SELECT provider_payment_id FROM transactions WHERE transaction_type='test_credit'")
+            self.assertIsNone((await cur.fetchone())[0])
+
+    async def test_promocode_upgrade_extend_and_preserve_start(self):
+        service, panel = await self.service()
+        await db.purchase_tariff(123, "START")
+        await service.sync_user(123)
+        self.now += timedelta(days=5)
+        await db.create_promo("WELCOME7", "STANDARD", 7, 2)
+        old_balance = await db.get_balance(123)
+        result = await db.redeem_promo(123, "welcome7")
+        self.assertEqual(datetime.fromisoformat(result["expires_at"]), self.now + timedelta(days=7))
+        self.assertEqual(await db.get_balance(123), old_balance)
+        self.assertTrue(await db.has_used_start(123))
+        await service.sync_user(123)
+        self.assertEqual(panel.events[-2:], [("disable", 1), ("add", 2)])
+        with self.assertRaises(ValueError):
+            await db.redeem_promo(123, "WELCOME7")
+        await db.create_promo("MORE3", "STANDARD", 3, 1)
+        result = await db.redeem_promo(123, "MORE3")
+        self.assertEqual(datetime.fromisoformat(result["expires_at"]), self.now + timedelta(days=10))
+        await db.create_promo("WRONG3", "PREMIUM", 3, 1)
+        with self.assertRaises(ValueError):
+            await db.redeem_promo(123, "WRONG3")
+        rows = await db.list_promos()
+        self.assertEqual(next(row["used"] for row in rows if row["code"] == "WRONG3"), 0)
+
+    async def test_promocode_limited_concurrent_and_disable(self):
+        await db.register_user(456, "", "Test2")
+        await db.create_promo("LIMIT1", "PREMIUM", 5, 1)
+        results = await asyncio.gather(db.redeem_promo(123, "LIMIT1"), db.redeem_promo(456, "LIMIT1"), return_exceptions=True)
+        self.assertEqual(sum(isinstance(x, dict) for x in results), 1)
+        self.assertEqual(sum(isinstance(x, ValueError) for x in results), 1)
+        await db.create_promo("OFFCODE", "STANDARD", 5, 1)
+        self.assertTrue(await db.disable_promo("OFFCODE"))
+        with self.assertRaises(ValueError):
+            await db.redeem_promo(456, "OFFCODE")
+
+    async def test_owner_credit_confirmation_and_flag(self):
+        with patch.dict(os.environ, {"BOT_TOKEN":"123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"}):
+            import bot
+        msg = SimpleNamespace(text="/admin_credit 123 300 CONFIRM",message_id=10,
+                 from_user=SimpleNamespace(id=123),chat=SimpleNamespace(type="private"),answer=AsyncMock())
+        before = await db.get_balance(123)
+        with patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"123","ADMIN_TEST_CREDIT_ENABLED":"false"}):
+            await bot.admin_credit_handler(msg)
+        self.assertEqual(await db.get_balance(123), before)
+        with patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"123","ADMIN_TEST_CREDIT_ENABLED":"true"}):
+            msg.from_user.id = 456
+            await bot.admin_credit_handler(msg)
+            self.assertEqual(await db.get_balance(123), before)
+            msg.from_user.id = 123
+            msg.text = "/admin_credit 123 300"
+            await bot.admin_credit_handler(msg)
+            self.assertEqual(await db.get_balance(123), before)
+            msg.text = "/admin_credit 123 300 CONFIRM"
+            await bot.admin_credit_handler(msg)
+            self.assertEqual(await db.get_balance(123), before + 30000)
+
 
 if __name__ == "__main__":
     unittest.main()
